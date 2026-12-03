@@ -735,9 +735,7 @@ $('#fill-agent').addEventListener('click', async (ev) => {
     const d = await api('/api/agent-draft', { title: f.elements.title.value, job: f.elements.job.value });
     if (!f.elements.title.value.trim()) f.elements.title.value = f.elements.job.value.slice(0, 40);
     f.elements.job.value = d.job;
-    const ai = f.elements.provider.value;
-    const tier = { auto: { best: 'best', balanced: 'balanced', fast: 'fast' }, claude: { best: 'opus', balanced: 'sonnet', fast: 'haiku' }, codex: { best: 'high', balanced: 'medium', fast: 'low' } }[ai][d.model];
-    fillModelSelects(f, tier, ai === 'auto' ? 'auto' : { claude: { best: 'high', balanced: 'medium', fast: 'low' }, codex: { best: 'opus', balanced: 'sonnet', fast: 'haiku' } }[ai][d.model]);
+    // The AI and model are left as they are (Auto for a new agent), so the model is picked per task.
     f.elements.review.checked = !!d.review;
     if (!editing) f.elements.profile.value = d.profile || '';
     if (d.names?.length) {
