@@ -74,9 +74,13 @@ def cmd_update(a):
 
 
 def cmd_token(a):
-    from .server import access_token, home_dir
-    print(f"Access link for other devices: http://<this-computer>:{PORT}/?token={access_token(home_dir())}")
-    print("Other devices only work when Lighthouse runs with --lan (installer option --lan).")
+    from .server import access_token, home_dir, lan_ip
+    code = access_token(home_dir())
+    print(f"Open Lighthouse from any device on your network:  http://{lan_ip()}:{PORT}/?token={code}")
+    print(f"Or go to http://{lan_ip()}:{PORT} and enter this access code:  {code}")
+    print("On this computer itself: http://127.0.0.1:" + str(PORT) + "  (no code needed)")
+    if has_service() and "--lan" not in open(UNIT).read():
+        print("Note: Lighthouse is set to this computer only. Re-run the installer with --lan to open it to the network.")
 
 
 def cmd_uninstall(a):
@@ -98,14 +102,15 @@ def main(argv=None):
     p.add_argument("--version", action="version", version=f"lighthouse {VERSION}")
     sub = p.add_subparsers(dest="cmd")
     s = sub.add_parser("start", help="run in this terminal (the service uses this)")
-    s.add_argument("--lan", action="store_true", help="reachable from other devices, with the access token")
+    s.add_argument("--lan", action="store_true", help="reachable from other devices, with the access code")
+    s.add_argument("--local-only", action="store_true", help="only this computer (the default for `start`)")
     s.add_argument("--port", type=int, default=PORT)
     sub.add_parser("status", help="is it running?").set_defaults(fn=cmd_status)
     sub.add_parser("restart", help="restart the service").set_defaults(fn=cmd_service("restart"))
     sub.add_parser("stop", help="stop the service").set_defaults(fn=cmd_service("stop"))
     sub.add_parser("logs", help="follow the service log").set_defaults(fn=cmd_logs)
     sub.add_parser("update", help="get the newest version and restart").set_defaults(fn=cmd_update)
-    sub.add_parser("token", help="show the link for other devices").set_defaults(fn=cmd_token)
+    sub.add_parser("token", help="show the link and access code for other devices").set_defaults(fn=cmd_token)
     u = sub.add_parser("uninstall", help="remove Lighthouse (keeps your data unless --purge)")
     u.add_argument("--purge", action="store_true")
     u.set_defaults(fn=cmd_uninstall)

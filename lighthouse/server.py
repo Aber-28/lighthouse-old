@@ -26,6 +26,27 @@ def home_dir():
     return home
 
 
+def lan_ip():
+    """This computer's address on the local network (no traffic is sent)."""
+    import socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+            sk.connect(("192.0.2.1", 9))
+            return sk.getsockname()[0]
+    except OSError:
+        return "<this-computer>"
+
+
+SIGN_IN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Lighthouse</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/style.css"></head>
+<body><main class="signin"><img src="/favicon.svg" alt="" width="72" height="72"><h1>Lighthouse</h1>
+<form method="get" action="/" class="form"><label>Access code
+<input name="token" autocomplete="current-password" required autofocus></label>
+{error}<button class="primary">Open</button></form>
+<p class="small muted">On the Lighthouse computer, run <code>lighthouse token</code> to see the code.</p></main></body></html>"""
+
+
 def access_token(home):
     path = os.path.join(home, "token")
     if not os.path.exists(path):
@@ -115,7 +136,15 @@ def make_handler(app):
                 return self._send(302, b"", "text/plain", {
                     "Location": "/", "Set-Cookie": f"lighthouse={app.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000"})
             if not self._allowed():
-                return self._send(403, b"Open the access link printed by `lighthouse token`.", "text/plain")
+                if url.path in ("/favicon.svg", "/style.css"):  # the sign-in page needs these
+                    name, ctype = STATIC[url.path]
+                    with open(os.path.join(WEB, name), "rb") as f:
+                        return self._send(200, f.read(), ctype)
+                if url.path.startswith("/api/") or not app.lan:
+                    return self._send(403, {"error": "Sign in first"} if app.lan else
+                                      b"Lighthouse only accepts this computer's own address.", "application/json" if app.lan else "text/plain")
+                err = '<p class="error">That code is not right.</p>' if q.get("token") else ""
+                return self._send(401 if q.get("token") else 200, SIGN_IN_PAGE.format(error=err).encode(), "text/html")
             if url.path in STATIC:
                 name, ctype = STATIC[url.path]
                 with open(os.path.join(WEB, name), "rb") as f:
@@ -217,7 +246,7 @@ def serve(port=7788, lan=False):
     httpd.daemon_threads = True
     print(f"Lighthouse {VERSION} is running: http://127.0.0.1:{port}", flush=True)
     if lan:
-        print(f"From other devices: http://<this-computer>:{port}/?token={app.token}", flush=True)
+        print(f"From other devices: http://{lan_ip()}:{port}  (access code: run `lighthouse token`)", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

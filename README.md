@@ -16,10 +16,13 @@ Linux with Python 3.10+ and git (on Debian/Ubuntu the installer can add them):
 curl -fsSL https://raw.githubusercontent.com/Aber-28/Lighthouse/main/install.sh | bash
 ```
 
-Then open <http://127.0.0.1:7788>. It runs as a service that starts by itself and restarts if it stops.
+It runs as a service that starts by itself and restarts if it stops. At the end the installer prints a link like
+`http://192.168.1.20:7788/?token=…`. Open it from **any browser on your network** (laptop, phone, tablet). Each
+device signs in once with that access code and stays signed in. Run `lighthouse token` to see the link again.
 
-- Reach it from other devices: `curl -fsSL …/install.sh | bash -s -- --lan`, then `lighthouse token` for the link.
+- Only this computer, not the network: `curl -fsSL …/install.sh | bash -s -- --local`
 - Run the same line again to update, or use `lighthouse update`.
+- For access from outside your home, put it behind a reverse proxy with HTTPS (for example Nginx Proxy Manager) or a VPN. Don't forward the port straight to the internet.
 
 Lighthouse runs agents only on your **Claude and ChatGPT sign-ins, never on API keys**. It removes API key variables from the agents' environment and refuses any run that tries to use one. If you haven't signed in yet:
 
@@ -46,13 +49,15 @@ Then run the installer again so the service can find them.
 ```text
 lighthouse status | restart | stop | logs | update | token | uninstall [--purge]
 lighthouse start [--lan] [--port N]     run in the foreground (the service uses this)
+lighthouse token                         link and access code for other devices
 ```
 
 Data lives in `~/.lighthouse` (a SQLite database and the role workspaces).
 
 ## Safety
 
-- It listens only on this computer unless you start it with `--lan`, and then it needs the access token.
+- Other devices need the access code; it is kept in `~/.lighthouse/token` (delete the file and restart to change it).
+  Traffic on your network is plain HTTP, so use a reverse proxy with HTTPS if you don't trust the network.
 - Agents can run commands as your user. Roles set to full access do so without asking. Try it on a machine or VM you're happy to experiment on.
 
 ## Development
