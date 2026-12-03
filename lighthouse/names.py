@@ -180,3 +180,38 @@ def write_profile(name, title, job, lead=False, theme=""):
         except (providers.ProviderError, OSError):
             continue
     return fallback
+
+
+def draft_agent(title, hint=""):
+    """A starting point for a new agent from its job title: what they do, a model level, review, and a profile."""
+    import json as _json
+    title = title.strip() or "Assistant"
+    coding = bool(re.search(r"develop|engineer|code|program|script|devops|automation", f"{title} {hint}", re.I))
+    fallback = {"job": hint.strip() or f"Handles {title.lower()} work for the team",
+                "model": "best" if coding else "balanced", "review": coding, "profile": ""}
+    if os.environ.get("LIGHTHOUSE_MOCK") == "1":
+        fallback["job"] = hint.strip() or f"Takes care of everything a {title} does"
+        return fallback
+    prompt = (f"Draft a new AI teammate for a small team that helps one person with their home lab and projects.\n"
+              f"Job title: {title}\n{('Notes from the person: ' + hint) if hint.strip() else ''}\n"
+              "Reply with only JSON, no other text, with these keys:\n"
+              '"job": one plain sentence saying what they do (under 25 words);\n'
+              '"model": "best" for hard work like code or system changes, "balanced" for normal work, "fast" for quick simple lookups;\n'
+              '"review": true if they write code or change systems, so a teammate should check their work, else false;\n'
+              '"profile": markdown with exactly these headings: "## Who they are" (two sentences), "## Responsibilities" '
+              '(3-5 bullets), "## How they work" (3-5 bullets), "## Never without asking" (2-4 bullets). Plain simple '
+              "English, under 160 words.")
+    for cli in ("claude", "codex"):
+        if not providers.signin(cli)["ok"]:
+            continue
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out = providers.runner(cli)(prompt, tmp, model="haiku" if cli == "claude" else "low", access="readonly")
+            text = out["text"]
+            data = _json.loads(text[text.index("{"):text.rindex("}") + 1])
+            return {"job": str(data.get("job") or fallback["job"])[:300],
+                    "model": data.get("model") if data.get("model") in ("best", "balanced", "fast") else fallback["model"],
+                    "review": bool(data.get("review", coding)), "profile": str(data.get("profile") or "")[:3000]}
+        except (providers.ProviderError, OSError, ValueError):
+            continue
+    return fallback

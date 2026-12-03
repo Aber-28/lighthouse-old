@@ -666,6 +666,7 @@ function openRoleForm(role) {
   if (role && !role.budget) f.elements.budget.value = '';
   f.elements.review.checked = !!role?.review;
   $('#name-options').hidden = true; $('#name-options').innerHTML = ''; shownNames = [];
+  f.elements.profile.value = ''; $('#fill-note').hidden = true;
   $('#role-delete').hidden = !role || !!role.is_lead;
   $('#role-head').textContent = role ? `${role.name}${role.name !== role.title ? ' · ' + role.title : ''}` : 'New agent';
   editing = role ? role.id : null;
@@ -695,7 +696,7 @@ $('#role-form').addEventListener('submit', async (ev) => {
       await api(`/api/roles/${f.elements.id.value}/delete`, {});
     } else {
       if (!f.elements.name.value.trim() && !(state.setup.name_themes.join() === 'jobs' && !state.setup.name_customs.length)) { btn.textContent = 'Picking a name…'; }
-      await api('/api/roles', { id: f.elements.id.value ? +f.elements.id.value : null, name: f.elements.name.value, title: f.elements.title.value, job: f.elements.job.value, provider: f.elements.provider.value, model: f.elements.model.value, backup_model: f.elements.backup_model.value, access: f.elements.access.value, budget: f.elements.budget.value || 0, review: f.elements.review.checked });
+      await api('/api/roles', { id: f.elements.id.value ? +f.elements.id.value : null, name: f.elements.name.value, title: f.elements.title.value, job: f.elements.job.value, provider: f.elements.provider.value, model: f.elements.model.value, backup_model: f.elements.backup_model.value, ...(editing ? {} : { profile: f.elements.profile.value }), access: f.elements.access.value, budget: f.elements.budget.value || 0, review: f.elements.review.checked });
     }
     $('#role-dialog').close(); refresh();
   } catch (e) { formError(f, e.message); } finally { if (btn) { btn.disabled = false; btn.textContent = action === 'delete' ? 'Remove' : 'Save'; } }
@@ -721,6 +722,34 @@ async function suggestNames(more) {
   finally { b.disabled = false; b.textContent = 'Suggest names'; }
 }
 $('#suggest-name').addEventListener('click', () => suggestNames(false));
+
+// Fill in for me: a starting point for a new agent from its job title, ready to edit.
+$('#fill-agent').addEventListener('click', async (ev) => {
+  const f = $('#role-form'), b = ev.currentTarget;
+  b.disabled = true; b.textContent = 'Filling in…';
+  try {
+    const d = await api('/api/agent-draft', { title: f.elements.title.value, job: f.elements.job.value });
+    if (!f.elements.title.value.trim()) f.elements.title.value = f.elements.job.value.slice(0, 40);
+    f.elements.job.value = d.job;
+    const ai = f.elements.provider.value;
+    const tier = { auto: { best: 'best', balanced: 'balanced', fast: 'fast' }, claude: { best: 'opus', balanced: 'sonnet', fast: 'haiku' }, codex: { best: 'high', balanced: 'medium', fast: 'low' } }[ai][d.model];
+    fillModelSelects(f, tier, ai === 'auto' ? 'auto' : { claude: { best: 'high', balanced: 'medium', fast: 'low' }, codex: { best: 'opus', balanced: 'sonnet', fast: 'haiku' } }[ai][d.model]);
+    f.elements.review.checked = !!d.review;
+    if (!editing) f.elements.profile.value = d.profile || '';
+    if (d.names?.length) {
+      if (!f.elements.name.value.trim()) f.elements.name.value = d.names[0];
+      shownNames = d.names;
+      $('#name-options').hidden = false;
+      $('#name-options').innerHTML = `<span class="small muted">Pick one, or type your own above:</span>
+        <div class="row wrap gap6">${shownNames.map((n) => `<button type="button" class="pill name-pick" data-pick-name="${esc(n)}" aria-pressed="${n === f.elements.name.value}">${esc(n)}</button>`).join('')}
+        <button type="button" class="pill" data-more-names>More ideas</button></div>`;
+    }
+    $('#fill-note').hidden = false;
+    $('#fill-note').textContent = 'Filled in. Change anything you like' + (d.profile && !editing ? '; their profile is drafted too and appears in the Profile tab after you save.' : '.');
+    formError(f);
+  } catch (e) { formError(f, e.message); }
+  finally { b.disabled = false; b.textContent = 'Fill in for me'; }
+});
 $('#name-options').addEventListener('click', (ev) => {
   const el = ev.target.closest('button'); if (!el) return;
   ev.stopPropagation();

@@ -384,6 +384,15 @@ def make_handler(app):
                         if not r["is_lead"] and not any(t["role_id"] == r["id"] for t in s.tasks()):
                             s.delete_role(r["id"])
                 return self._send(200, {"ok": True})
+            if path == "/api/agent-draft":
+                from .names import draft_agent
+                title = str(body.get("title", "")).strip()[:40]
+                hint = str(body.get("job", "")).strip()[:300]
+                if not title and not hint:
+                    return self._send(400, {"error": "Type a job title first (or a few words about the job)."})
+                d = draft_agent(title or hint[:40], hint)
+                d["names"] = e.name_options(title or "Assistant", d["job"])
+                return self._send(200, d)
             if path == "/api/suggest-name":
                 title = str(body.get("title", "")).strip()[:40] or "Assistant"
                 avoid = [str(x)[:40] for x in body.get("avoid", [])][:40]
@@ -400,11 +409,13 @@ def make_handler(app):
                 if other and other["id"] != rid and other["name"].lower() == body["name"].lower():
                     return self._send(400, {"error": "Another agent already has that name."})
                 before = s.role(rid) if rid else None
+                if not rid and body.get("profile"):   # a drafted profile: use the agent's real name in it
+                    body["profile"] = str(body["profile"])[:8000].replace("## Who they are", f"## Who {body['name']} is")
                 new_id = s.save_role(body, rid)
                 if before and before["name"] != body["name"] and before["profile"]:
                     # keep the profile, with the new name in it
                     s.save_role({"profile": before["profile"].replace(before["name"], body["name"])}, rid)
-                if not rid or "profile" not in body and not s.role(new_id)["profile"]:
+                if not s.role(new_id)["profile"].strip():
                     e.profile_later(new_id)
                 return self._send(200, {"id": new_id})
             m = re.fullmatch(r"/api/roles/(\d+)/models", path)
