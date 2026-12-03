@@ -26,6 +26,7 @@ function setAccess(value) {
   $('#access-about').innerHTML = ACCESS_ABOUT[v];
 }
 function drawTeamAccess() {
+  if (!$('#team-slider')) return;   // lives in Settings; only drawn while Settings is open
   const v = teamLevel();
   if (document.activeElement !== $('#team-slider')) $('#team-slider').value = ACCESS_STOPS.indexOf(v);
   $('#team-slider').setAttribute('aria-valuetext', ACCESS[v]);
@@ -455,6 +456,13 @@ let setNames = null;   // name themes being picked in Settings, not saved yet
 function renderSettings() {
   const s = state.setup;
   const html = `<h3>Settings</h3>
+    <h4>Team access</h4>
+    <div class="team-access">
+      <div class="row between"><span class="small muted">How much can agents do on their own?</span><b id="team-access-label" class="small"></b></div>
+      <input type="range" id="team-slider" min="0" max="2" step="1" value="${ACCESS_STOPS.indexOf(teamLevel())}" aria-label="Access level for the whole team">
+      <div class="access-stops" aria-hidden="true"><span>Supervised</span><span>Cautious</span><span>Autonomous</span></div>
+      <p class="small muted" id="team-access-about"></p>
+    </div>
     <h4>Look</h4>${choiceGrid(LOOKS, s.theme, 'data-set-look')}
     <h4>Agent names</h4><p class="small muted">Now: ${esc(themeSummary(s.name_themes, s.name_customs))}. Pick as many as you like.</p>
     ${nameGrid(s.themes, setNames ?? s.name_themes, s.name_customs, 'data-set-names', 's')}
@@ -471,6 +479,7 @@ function renderSettings() {
     box.dataset.last = html; box.innerHTML = html;
     Object.entries(keep).forEach(([id, v]) => { const el = document.getElementById(id); if (el && v) el.value = v; });
   }
+  drawTeamAccess();
 }
 
 // Forms
@@ -586,12 +595,13 @@ function clearSkillForm() { $('#k-old').value = ''; $('#k-name').value = ''; $('
 
 $('#access-slider').addEventListener('input', (ev) => setAccess(ACCESS_STOPS[+ev.target.value]));
 $('#access-inherit').addEventListener('change', (ev) => setAccess(ev.target.checked ? 'inherit' : teamLevel()));
-$('#team-slider').addEventListener('change', async (ev) => {
+document.addEventListener('change', async (ev) => {
+  if (ev.target.id !== 'team-slider') return;
   const v = ACCESS_STOPS[+ev.target.value];
   state.setup.access_default = v; drawTeamAccess();
   try { await api('/api/settings', { access_default: v }); lastJson = ''; refresh(); } catch (e) { alert(e.message); }
 });
-$('#team-slider').addEventListener('input', (ev) => { $('#team-access-label').textContent = ACCESS[ACCESS_STOPS[+ev.target.value]]; });
+document.addEventListener('input', (ev) => { if (ev.target.id === 'team-slider') $('#team-access-label').textContent = ACCESS[ACCESS_STOPS[+ev.target.value]]; });
 $('#role-tabs').addEventListener('click', (ev) => { const t = ev.target.closest('[data-tab]'); if (t) showTab(t.dataset.tab); });
 $('#role-dialog').addEventListener('click', async (ev) => {
   const el = ev.target.closest('button'); if (!el) return;

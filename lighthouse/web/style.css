@@ -237,8 +237,8 @@ button.icon { position: relative; }
 .access input[type=range] { width: 100%; accent-color: var(--accent); margin: 4px 0 0; }
 .access-stops { display: flex; justify-content: space-between; font-size: .85rem; color: var(--muted); font-weight: 600; }
 .access p { margin: 2px 0 0; }
-.team-access { margin-bottom: 12px; gap: 3px; }
+.team-access { display: flex; flex-direction: column; gap: 3px; padding: 10px 12px; border: var(--border) solid var(--line); border-radius: var(--radius); background: var(--bg); }
 .team-access input[type=range] { width: 100%; accent-color: var(--accent); margin: 2px 0 0; }
-.team-access .access-stops { font-size: .75rem; }
+.team-access .access-stops { font-size: .85rem; }
 .team-access p { margin: 2px 0 0; }
 .access input[type=range]:disabled { opacity: .45; }
