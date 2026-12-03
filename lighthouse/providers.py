@@ -40,6 +40,105 @@ def clean_env():
 
 _signin_cache = {}
 
+# How much of each subscription's limits is used: {"claude": {"session": {"pct", "resets"}, "week": {...}, "updated"}}
+# Claude Code reports it with every run; Codex writes it to its session log.
+USAGE = {}
+
+
+def note_usage(cli, session=None, week=None):
+    u = USAGE.setdefault(cli, {})
+    if session:
+        u["session"] = session
+    if week:
+        u["week"] = week
+    if session or week:
+        u["updated"] = time.time()
+
+
+def _window(util, resets):
+    try:
+        pct = float(util)
+    except (TypeError, ValueError):
+        return None
+    return {"pct": round(pct * 100 if pct <= 1.0 else pct, 1), "resets": resets}
+
+
+def read_claude_usage(ev):
+    info = ev.get("rate_limit_info") or {}
+    windows = info.get("unifiedWindows") or {}
+    five, seven = windows.get("five_hour"), windows.get("seven_day")
+    session = _window(five.get("utilization"), five.get("resetsAt")) if five else None
+    week = _window(seven.get("utilization"), seven.get("resetsAt")) if seven else None
+    kind = info.get("rateLimitType", "")
+    if not session and kind == "five_hour":
+        session = _window(info.get("utilization"), info.get("resetsAt"))
+    if not week and kind == "seven_day":
+        week = _window(info.get("utilization"), info.get("resetsAt"))
+    note_usage("claude", session, week)
+
+
+def _codex_limits(obj):
+    """Finds a Codex rate_limits block anywhere in an event."""
+    if isinstance(obj, dict):
+        if isinstance(obj.get("rate_limits"), dict):
+            return obj["rate_limits"]
+        for v in obj.values():
+            found = _codex_limits(v)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for v in obj:
+            found = _codex_limits(v)
+            if found:
+                return found
+    return None
+
+
+def read_codex_usage(limits):
+    session = week = None
+    for key in ("primary", "secondary"):
+        w = limits.get(key) or {}
+        if "used_percent" not in w:
+            continue
+        resets = w.get("resets_at") or (time.time() + w["resets_in_seconds"] if w.get("resets_in_seconds") else None)
+        win = _window(w["used_percent"] if w["used_percent"] > 1 else w["used_percent"] * 100, resets)
+        minutes = w.get("window_minutes") or (300 if key == "primary" else 10080)
+        if minutes <= 24 * 60:
+            session = win
+        else:
+            week = win
+    note_usage("codex", session, week)
+
+
+def codex_usage_from_log():
+    """The newest rate limits Codex wrote to its session log (~/.codex/sessions)."""
+    root = os.path.expanduser("~/.codex/sessions")
+    newest, newest_t = None, 0
+    for dirpath, _, files in os.walk(root):
+        for f in files:
+            if f.endswith(".jsonl"):
+                p = os.path.join(dirpath, f)
+                t = os.path.getmtime(p)
+                if t > newest_t:
+                    newest, newest_t = p, t
+    if not newest:
+        return
+    try:
+        with open(newest, errors="replace") as fh:
+            lines = fh.readlines()[-400:]
+    except OSError:
+        return
+    for line in reversed(lines):
+        if "rate_limits" not in line:
+            continue
+        try:
+            limits = _codex_limits(json.loads(line))
+        except ValueError:
+            continue
+        if limits:
+            read_codex_usage(limits)
+            return
+
 
 def signin(cli):
     """{"ok": bool, "text": str}: is this CLI signed in with an account (not an API key)? Cached for a minute."""
@@ -181,6 +280,8 @@ def run_claude(prompt, cwd, model="", access="safe", session="", on_event=None, 
                     inp = part.get("input", {})
                     detail = inp.get("command") or inp.get("file_path") or inp.get("pattern") or inp.get("url") or ""
                     on_event and on_event("tool", f"{part.get('name')} {detail}".strip()[:300])
+        elif ev.get("type") == "rate_limit_event":
+            read_claude_usage(ev)
         elif ev.get("type") == "result":
             out["text"] = ev.get("result") or ""
             out["cost"] = float(ev.get("total_cost_usd") or 0)
@@ -225,6 +326,10 @@ def run_codex(prompt, cwd, model="", access="safe", session="", on_event=None, p
         except ValueError:
             return
         kind, item = ev.get("type"), ev.get("item") or {}
+        if "rate_limits" in line:
+            limits = _codex_limits(ev)
+            if limits:
+                read_codex_usage(limits)
         if kind == "thread.started" and ev.get("thread_id"):
             out["session"] = ev["thread_id"]
         elif kind == "item.started" and item.get("type") == "command_execution":
@@ -244,6 +349,7 @@ def run_codex(prompt, cwd, model="", access="safe", session="", on_event=None, p
             on_event and on_event("error", msg)
 
     code, stderr = _stream(args, prompt, cwd, on_line, procs if procs is not None else {}, key)
+    codex_usage_from_log()
     _check_exit(code, stderr, "Codex", out["text"])
     return out
 
@@ -251,6 +357,7 @@ def run_codex(prompt, cwd, model="", access="safe", session="", on_event=None, p
 def run_mock(prompt, cwd, model="", access="safe", session="", on_event=None, procs=None, key=None, provider="claude"):
     """A pretend agent for tests and demos (LIGHTHOUSE_MOCK=1). It learns a skill and follows simple cues."""
     time.sleep(float(os.environ.get("LIGHTHOUSE_MOCK_DELAY", "0.3")))
+    note_usage(provider, {"pct": 23.0, "resets": time.time() + 7200}, {"pct": 61.0, "resets": time.time() + 3 * 86400})
     on_event and on_event("tool", "Read skills/")
     skills = os.path.join(cwd, "skills")
     os.makedirs(skills, exist_ok=True)

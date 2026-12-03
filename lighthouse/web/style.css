@@ -242,3 +242,15 @@ button.icon { position: relative; }
 .team-access .access-stops { font-size: .85rem; }
 .team-access p { margin: 2px 0 0; }
 .access input[type=range]:disabled { opacity: .45; }
+.ai-group { display: inline-flex; align-items: center; gap: 6px; margin-right: 6px; }
+.meters { display: inline-flex; align-items: center; gap: 8px; background: none; border: 0; padding: 2px 4px; border-radius: 6px; cursor: pointer; color: var(--muted); }
+.meters:hover { background: var(--sunk); }
+.meters.link { text-decoration: underline; }
+.meter { display: inline-flex; align-items: center; gap: 4px; font-size: .78rem; }
+.m-label { font-weight: 700; }
+.m-bar { width: 46px; height: 6px; background: var(--sunk); border-radius: 3px; overflow: hidden; border: 1px solid var(--line); }
+.m-bar i { display: block; height: 100%; background: var(--ok); }
+.meter.warn .m-bar i { background: var(--warn); }
+.meter.bad .m-bar i { background: var(--bad); }
+.meter.bad .m-pct { color: var(--bad); font-weight: 700; }
+.m-pct { font-family: var(--mono); min-width: 2.6em; }

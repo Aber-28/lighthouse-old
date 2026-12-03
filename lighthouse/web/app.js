@@ -90,6 +90,29 @@ function plain(text) {
   return html;
 }
 
+// Usage meters: how much of the subscription's 5-hour session and weekly limit is used.
+function when(ts) {
+  if (!ts) return '';
+  const d = new Date(ts * 1000), soon = ts - Date.now() / 1000 < 86400;
+  return soon ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : d.toLocaleDateString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+}
+function meter(label, w) {
+  if (!w) return '';
+  const pct = Math.max(0, Math.min(100, w.pct));
+  const cls = pct >= 95 ? 'bad' : pct >= 80 ? 'warn' : '';
+  return `<span class="meter ${cls}"><span class="m-label">${label}</span><span class="m-bar"><i style="width:${pct}%"></i></span><span class="m-pct">${Math.round(pct)}%</span></span>`;
+}
+function meters(k, p) {
+  if (!p.ok) return '';
+  const u = p.usage;
+  if (p.checking_usage) return `<span class="meters muted small">checking usage…</span>`;
+  if (!u || (!u.session && !u.week)) return `<button class="meters link small" data-usage-refresh="${k}" title="Runs a tiny request so ${esc(p.name)} reports its limits">Show usage</button>`;
+  const tip = [u.session && `Session (5 hours): ${Math.round(u.session.pct)}% used${u.session.resets ? ', resets ' + when(u.session.resets) : ''}`,
+    u.week && `Week: ${Math.round(u.week.pct)}% used${u.week.resets ? ', resets ' + when(u.week.resets) : ''}`,
+    `Updated ${ago(u.updated)}. Click to check now.`].filter(Boolean).join('\n');
+  return `<button class="meters" data-usage-refresh="${k}" title="${esc(tip)}" aria-label="${esc(p.name)} usage. ${esc(tip)}">${meter('5h', u.session)}${meter('Week', u.week)}</button>`;
+}
+
 function providerPills() {
   return Object.entries(state.providers).map(([k, p]) => {
     const t = toolStage(k, p);
@@ -99,7 +122,7 @@ function providerPills() {
     }
     const label = { missing: 'not installed · Install', installing: 'installing' + (p.job?.progress != null ? ` ${Math.round(p.job.progress)}%` : '…'),
       installed: 'installed, not signed in · Sign in', signing: 'signing in…', ready: 'signed in', unknown: p.text }[t];
-    return `<button class="pill ${p.ok ? 'ok' : 'missing'}" data-tool="${k}">${esc(p.name)}: ${esc(label)}</button>`;
+    return `<span class="ai-group"><button class="pill ${p.ok ? 'ok' : 'missing'}" data-tool="${k}">${esc(p.name)}: ${esc(label)}</button>${meters(k, p)}</span>`;
   }).join('');
 }
 
@@ -647,6 +670,7 @@ document.addEventListener('click', async (ev) => {
     else if (d.role) openRoleForm(roleById(+d.role));
     else if (d.task) showDetail(+d.task);
     else if (d.tool) showTool(d.tool);
+    else if (d.usageRefresh) { await api(`/api/usage/${d.usageRefresh}`, {}); lastJson = ''; refresh(); }
     else if (d.toolInstall || d.toolLogin || d.toolCancel) {
       const cli = d.toolInstall || d.toolLogin || d.toolCancel;
       el.disabled = true; el.textContent = d.toolCancel ? 'Cancelling…' : 'Starting…';

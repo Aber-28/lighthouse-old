@@ -240,6 +240,18 @@ class LighthouseTest(unittest.TestCase):
         names = self.call("/api/suggest-name", {"title": "Researcher", "job": "Finds"})["names"]
         self.assertGreaterEqual(len(names), 1)
 
+    def test_usage_readers(self):
+        from lighthouse import providers as pr
+        pr.USAGE.clear()
+        pr.read_claude_usage({"type": "rate_limit_event", "rate_limit_info": {"rateLimitType": "seven_day", "utilization": 0.55,
+                              "unifiedWindows": {"five_hour": {"utilization": 0.14, "resetsAt": 100},
+                                                 "seven_day": {"utilization": 0.55, "resetsAt": 200}}}})
+        self.assertEqual((pr.USAGE["claude"]["session"]["pct"], pr.USAGE["claude"]["week"]["pct"]), (14.0, 55.0))
+        pr.read_codex_usage({"primary": {"used_percent": 12.5, "window_minutes": 300, "resets_at": 5},
+                             "secondary": {"used_percent": 40.0, "window_minutes": 10080}})
+        self.assertEqual((pr.USAGE["codex"]["session"]["pct"], pr.USAGE["codex"]["week"]["pct"]), (12.5, 40.0))
+        self.assertEqual(pr._codex_limits({"payload": {"type": "token_count", "rate_limits": {"primary": {}}}}), {"primary": {}})
+
     def test_parse_blocks(self):
         text = 'Hi\n```lighthouse-task\n{"role":"Ops","title":"t"}\n```\n```lighthouse-status\n{"state":"done"}\n```'
         clean, handoffs, status = parse_blocks(text)

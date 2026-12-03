@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 from . import VERSION
 from .engine import Engine
 from .names import MAX_CUSTOM, THEMES, normalise
+from . import providers
 from .providers import CLI_NAMES, SIGN_IN_HELP, signin
 from .store import Store
 from .tools import Tools
@@ -91,6 +92,9 @@ class App:
         self.engine = Engine(self.store, home)
         self.tools = Tools(home)
         self.updater = Updater()
+        providers.USAGE.update(self.store.get("usage", {}))   # last known figures, until the next run updates them
+        self.saved_usage = json.dumps(providers.USAGE, sort_keys=True)
+        self.checking_usage = set()
 
     def setup(self):
         s = self.store
@@ -101,8 +105,30 @@ class App:
                 "theme": s.get("theme", "harbour"), "themes": THEMES, "lan": self.lan,
                 "access_default": s.get("access_default", "cautious")}
 
+    def check_usage(self, cli):
+        """Runs a tiny request so the AI reports its current limits (uses a sliver of the quota)."""
+        import tempfile
+        if cli in self.checking_usage or not signin(cli)["ok"]:
+            return
+        self.checking_usage.add(cli)
+
+        def go():
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    providers.runner(cli)("Reply with just: ok", tmp, model="haiku" if cli == "claude" else "",
+                                          access="readonly")
+            except (providers.ProviderError, OSError):
+                pass
+            finally:
+                self.checking_usage.discard(cli)
+        threading.Thread(target=go, daemon=True).start()
+
     def state(self):
         roles = self.store.roles()
+        now = json.dumps(providers.USAGE, sort_keys=True)
+        if now != self.saved_usage:
+            self.store.set("usage", providers.USAGE)
+            self.saved_usage = now
         busy = {tid: rid for rid, tid in self.engine.busy.items()}
         skills = []
         for r in roles:
@@ -115,7 +141,8 @@ class App:
             skills += own
         skills.sort(key=lambda s: -s["mtime"])
         return {"version": VERSION, "roles": roles, "tasks": self.store.tasks(), "skills": skills[:30],
-                "providers": {k: {**provider_info(k), "job": self.tools.view(k),
+                "providers": {k: {**provider_info(k), "job": self.tools.view(k), "usage": providers.USAGE.get(k),
+                                  "checking_usage": k in self.checking_usage,
                                   "limited_until": self.engine.limited.get(k) if self.engine.limited_now(k) else None}
                               for k in CLI_NAMES},
                 "running": list(busy), "setup": self.setup(), "update": self.updater.info}
@@ -286,6 +313,10 @@ def make_handler(app):
                 s.drop_session()  # sign out everywhere else
                 extra = {} if self._local() else {"Set-Cookie": self._new_session()}
                 return self._send(200, {"ok": True}, extra=extra)
+            m = re.fullmatch(r"/api/usage/(claude|codex)", path)
+            if m:
+                app.check_usage(m.group(1))
+                return self._send(200, {"ok": True})
             if path == "/api/update/check":
                 return self._send(200, app.updater.check())
             if path == "/api/update/apply":
