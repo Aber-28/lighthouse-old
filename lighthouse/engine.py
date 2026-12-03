@@ -14,7 +14,7 @@ import traceback
 from . import gitops, names, providers
 from .providers import ProviderError, runner
 
-BLOCK = re.compile(r"```(lighthouse-task|lighthouse-status|lighthouse-hire)\s*\n(.*?)```", re.S)
+BLOCK = re.compile(r"```(lighthouse-task|lighthouse-status|lighthouse-hire|lighthouse-secret)\s*\n(.*?)```", re.S)
 OTHER = {"claude": "codex", "codex": "claude"}
 NAMES = {"claude": "Claude Code", "codex": "Codex"}
 
@@ -37,7 +37,12 @@ def parse_blocks(text):
 
 
 def parse_all(text):
-    handoffs, hires, status = [], [], None
+    clean, handoffs, hires, status, _ = parse_everything(text)
+    return clean, handoffs, hires, status
+
+
+def parse_everything(text):
+    handoffs, hires, status, asks = [], [], None, []
     for kind, body in BLOCK.findall(text or ""):
         try:
             data = json.loads(body)
@@ -47,12 +52,14 @@ def parse_all(text):
             continue
         if kind == "lighthouse-task" and data.get("title"):
             handoffs.append(data)
+        elif kind == "lighthouse-secret" and data.get("name"):
+            asks.append(data)
         elif kind == "lighthouse-hire" and data.get("title"):
             hires.append(data)
         elif kind == "lighthouse-status":
             status = data
     clean = BLOCK.sub("", text or "").strip()
-    return clean, handoffs, hires, status
+    return clean, handoffs, hires, status, asks
 
 
 # Three access levels, set per agent with a slider. Older versions used "full" and "safe".
@@ -590,7 +597,7 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
                 result = runner(provider)(
                     prompt, ws, model=self.model_for(role, task, provider), access=access,
                     session=task["session"] if resuming else "",
-                    on_event=self.watch(tid), procs=self.procs, key=tid)
+                    on_event=self.watch(tid), procs=self.procs, key=tid, env=self.vault_env(role, task))
                 break
             except ProviderError as e:
                 if self.store.task(tid)["status"] == "failed":  # cancelled
@@ -620,7 +627,8 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
             return
         if branch:
             gitops.save(ws, f"Task #{tid}: {task['title']}")
-        text, handoffs, hires, status = parse_all(result["text"])
+        text, handoffs, hires, status, asks = parse_everything(result["text"])
+        text = self.scrub_after(role, task, text)
         for h in handoffs:
             target = self.store.role_by_name(str(h.get("role", ""))) or role
             hold = self.runaway(tid)
@@ -640,7 +648,11 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
         state = (status or {}).get("state", "done")
         fields = dict(output=text, session=result["session"] or "", provider_used=provider,
                       cost=task["cost"] + result["cost"], tokens=task["tokens"] + result["tokens"], answer="")
-        if state in ("needs-you", "needs_you", "blocked"):
+        keeper_q = self.keeper_requests(role, self.store.task(tid), asks)
+        if keeper_q:
+            self.store.update_task(tid, status="needs_you", question=keeper_q[0], payload=keeper_q[1], **fields)
+            self.store.log(tid, "ask", keeper_q[0])
+        elif state in ("needs-you", "needs_you", "blocked"):
             q = (status.get("question") or status.get("reason") or "The agent needs your input.").strip()
             self.store.update_task(tid, status="needs_you", question=q, **fields)
             self.store.log(tid, "ask", q)
@@ -653,6 +665,94 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
         else:
             self.store.update_task(tid, status="done", question="", **fields)
             self.store.log(tid, "done", "Finished")
+
+    # The Dungeon Keeper: secrets for agents, without them ever seeing the values
+    vault = None
+
+    def secrets_for(self, role, task):
+        """Which secrets this run may use: ones always allowed for this agent, plus ones you allowed for this task."""
+        v = self.vault
+        if not v or v.locked:
+            return []
+        supervised = level(role, self.team_access()) == "strict"
+        once = set(task["payload"].get("secrets_once", []))
+        return [s["id"] for s in v.listing()
+                if s["id"] in once or (not supervised and v.access(s["id"], role["id"]) == "always")]
+
+    def vault_env(self, role, task):
+        sids = self.secrets_for(role, task)
+        if sids:
+            names = ", ".join(s["name"] for s in self.vault.listing() if s["id"] in sids)
+            self.store.log(task["id"], "keeper", f"The Dungeon Keeper handed over: {names}")
+            for s in self.vault.listing():
+                if s["id"] in sids:
+                    self.store.vault_log(s["name"], role["name"], task["id"], "used")
+        return self.vault.env_for(sids) if sids else {}
+
+    def keeper_prompt(self, role, task):
+        v = self.vault
+        if not v:
+            return ""
+        if v.locked:
+            return ("\n# Secrets\nThe Dungeon Keeper's vault is locked right now. If you need a password or key, "
+                    "say so (status needs-you) and the person will unlock it.\n")
+        now = set(self.secrets_for(role, task))
+        mine = [s for s in v.listing() if s["id"] in now]
+        on_request = [s for s in v.listing() if s["id"] not in now and v.access(s["id"], role["id"])]
+        lines = [f"- {s['name']}: use ${s['env']} in commands" + (f" (username in ${s['env']}_USER)" if s["username"] else "")
+                 + (f". {s['note']}" if s["note"] else "") for s in mine]
+        ask = [f"- {s['name']}" for s in on_request]
+        return ("\n# Secrets (from the Dungeon Keeper)\n"
+                "Passwords, tokens and keys are kept by the Dungeon Keeper. You never see the values: they are in "
+                "environment variables for your commands. Use the variable (like $LH_V_NAS_ADMIN) directly in a command. "
+                "Never print, echo, save or repeat a secret's value, and never put one in a file, note, skill or a message to a teammate.\n"
+                + ("Ready for you now:\n" + "\n".join(lines) + "\n" if lines else "")
+                + ("You may ask for:\n" + "\n".join(ask) + "\n" if ask else "")
+                + "To ask for a secret you need (one listed above, or one you think the person has), add a block and "
+                "finish; the person decides, then you continue:\n```lighthouse-secret\n"
+                '{"name": "NAS admin", "why": "one plain sentence"}\n```\n')
+
+    def keeper_requests(self, role, task, asks):
+        """Turns an agent's request for a secret into a question for you: allow once, always, or deny."""
+        v = self.vault
+        for a in asks:
+            name, why = str(a.get("name", ""))[:60], str(a.get("why", "")).strip()[:300]
+            sid, secret = v.find(name) if v else (None, None)
+            if v is None or v.locked:
+                q = (f"The Dungeon Keeper: {role['name']} needs the secret \"{name}\", but the vault is locked. "
+                     "Unlock it in Settings › Vault, then approve.")
+            elif not secret:
+                q = (f"The Dungeon Keeper: {role['name']} asked for \"{name}\", which isn't in the vault"
+                     + (f" ({why})" if why else "") + ". Add it in Settings › Vault, then approve.")
+            elif sid in self.secrets_for(role, task):
+                continue   # already allowed
+            else:
+                q = f"The Dungeon Keeper: {role['name']} wants to use \"{secret['name']}\"" + (f" to {why}" if why else "") + "."
+            self.store.vault_log(name, role["name"], task["id"], "asked")
+            return q, dict(task["payload"], keeper={"name": name, "sid": sid or ""})
+        return None
+
+    def scrub_after(self, role, task, text):
+        """Blanks out any secret value an agent wrote: in its reply, its log, its notes and skills."""
+        from .vault import scrub
+        pairs = self.vault.values() if self.vault else []
+        if not pairs:
+            return text
+        ws = self.workspace(role)
+        for sub in ("notes", "skills"):
+            d = os.path.join(ws, sub)
+            for name in os.listdir(d):
+                path = os.path.join(d, name)
+                if os.path.isfile(path):
+                    with open(path, errors="replace") as f:
+                        old = f.read()
+                    new = scrub(old, pairs)
+                    if new != old:
+                        with open(path, "w") as f:
+                            f.write(new)
+                        self.store.log(task["id"], "keeper", f"Blanked out a secret written in {sub}/{name}")
+        self.store.scrub_log(task["id"], pairs)
+        return scrub(text, pairs)
 
     # Guardrail: stop agents handing work to each other without end
     MAX_PROJECT_TASKS = 30
@@ -837,9 +937,10 @@ or, if it needs fixing, {{"state": "done", "verdict": "changes", "notes": "exact
             profile += (f"\n# Latest team briefing (from {brief['by']}, "
                         f"{time.strftime('%a %d %b %H:%M', time.localtime(brief['at']))})\n{brief['text'][:1800]}\n")
         extra = (f"\n# From the person (always follow this)\n{role['extra'].strip()}\n" if role["extra"].strip() else "")
+        keeper = self.keeper_prompt(role, task) if "payload" in task else ""
         return f"""You are {role['name']}, the {role['title']} in a small AI team run by Lighthouse. Your job: {role['job']}.
 This folder is your own workspace and is kept between tasks.
-{profile}{extra}{takeover}
+{profile}{extra}{keeper}{takeover}
 Teammates you can hand work to:
 {team}
 
@@ -893,6 +994,27 @@ short summary and one lighthouse-status block."""
         task = self.store.task(task_id)
         if not task or task["status"] != "needs_you":
             return False
+        if task["payload"].get("keeper"):
+            k = task["payload"]["keeper"]
+            payload = {key: val for key, val in task["payload"].items() if key != "keeper"}
+            choice = choice or ("once" if approve else "deny")
+            role = self.store.role(task["role_id"])
+            sid, secret = self.vault.find(k["name"]) if self.vault else (None, None)
+            if choice == "deny" or not secret:
+                why = "you said no" if choice == "deny" else "it still isn't in the vault"
+                self.store.update_task(task_id, status="queued", question="", payload=payload,
+                                       answer=f"Declined. You can't use the secret \"{k['name']}\" ({why}). Do without it, or explain what you need.")
+                self.store.vault_log(k["name"], role["name"] if role else "?", task_id, "denied")
+                self.store.log(task_id, "you", f"Dungeon Keeper: no to {k['name']}")
+                return True
+            if choice == "always" and role:
+                self.vault.grant(sid, role["id"], "always")
+            payload["secrets_once"] = sorted(set(payload.get("secrets_once", [])) | {sid})
+            self.store.update_task(task_id, status="queued", question="", payload=payload,
+                                   answer=f"The person allowed you to use the secret \"{secret['name']}\". It's ready in your commands now.")
+            self.store.vault_log(secret["name"], role["name"] if role else "?", task_id, "allowed always" if choice == "always" else "allowed once")
+            self.store.log(task_id, "you", f"Dungeon Keeper: {'always' if choice == 'always' else 'once'} for {secret['name']}")
+            return True
         if task["payload"].get("retry_ask"):
             payload = {k: v for k, v in task["payload"].items() if k not in ("retry_ask", "attempts")}
             choice = choice or ("retry" if approve else "stop")

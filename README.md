@@ -57,6 +57,7 @@ Change any of it later under Settings (the gear icon).
 | **Skills** | Agents keep playbooks in `~/.lighthouse/workspaces/role-<id>/skills/*.md`. They read them before a task and create or improve them afterwards. |
 | **Handover** | Agents keep a handover note per task. If Claude hits its usage limit or loses its sign-in, Codex picks up from the note (and the other way round). Short hiccups are retried automatically. |
 | **Review** | Agents marked "reviewed" work on their own git branch. A teammate checks the work and sends it back if needed (up to two rounds), then you choose whether to add it to the main version. |
+| **Vault (the Dungeon Keeper)** | Passwords, tokens and keys, encrypted on your server (AES-256 via OpenSSL). The Keeper is part of Lighthouse, not an AI: agents never see a value. It goes into their commands as an environment variable, and is blanked out of anything they write. Per secret and agent: no access, ask me, or always. Every use is logged. Unlocks by itself, or with a passphrase after each restart. |
 | **Approvals** | When an agent asks, approving lets its next turn do what it asked. Cautious and Autonomous are guided by the agent's instructions; Supervised is also enforced by the AI tool itself (read-only until you approve). |
 | **Budgets** | Claude Code reports an estimated cost per run (what it would cost on the API; you pay your subscription). When an agent reaches its monthly budget, new tasks wait for your OK. |
 

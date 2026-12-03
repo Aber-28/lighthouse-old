@@ -201,12 +201,12 @@ def available():
     return {name: find(name) for name in CLI_NAMES}
 
 
-def _stream(args, prompt, cwd, on_line, procs, key):  # noqa: C901
+def _stream(args, prompt, cwd, on_line, procs, key, env=None):  # noqa: C901
     """Start a CLI, feed the prompt on stdin, call on_line for each stdout line. Returns (code, stderr)."""
     try:
         proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, bufsize=1, start_new_session=True,
-                                env=clean_env())
+                                env={**clean_env(), **(env or {})})
     except FileNotFoundError:
         raise ProviderError(f"Could not start {args[0]}.")
     procs[key] = proc
@@ -240,7 +240,7 @@ def _check_exit(code, stderr, name, text):
         raise ProviderError(f"{name} failed: {tail}")
 
 
-def run_claude(prompt, cwd, model="", access="safe", session="", on_event=None, procs=None, key=None):
+def run_claude(prompt, cwd, model="", access="safe", session="", on_event=None, procs=None, key=None, env=None):
     exe = find("claude")
     if not exe:
         raise ProviderError("Claude Code is not installed. Click \"Claude Code: not installed\" at the top to install it.")
@@ -292,7 +292,7 @@ def run_claude(prompt, cwd, model="", access="safe", session="", on_event=None, 
                 raise_later.append(out["text"] or "Claude Code reported an error.")
 
     raise_later = []
-    code, stderr = _stream(args, prompt, cwd, on_line, procs if procs is not None else {}, key)
+    code, stderr = _stream(args, prompt, cwd, on_line, procs if procs is not None else {}, key, env)
     if not out["text"]:
         out["text"] = "\n\n".join(streamed)
     if raise_later:
@@ -301,10 +301,11 @@ def run_claude(prompt, cwd, model="", access="safe", session="", on_event=None, 
     return out
 
 
-FORCE_CHATGPT = ["-c", 'forced_login_method="chatgpt"']  # Codex setting: only allow ChatGPT sign-in
+FORCE_CHATGPT = ["-c", 'forced_login_method="chatgpt"',   # Codex setting: only allow ChatGPT sign-in
+                 "-c", 'shell_environment_policy.inherit="all"']   # pass the Keeper's secrets on to commands
 
 
-def run_codex(prompt, cwd, model="", access="safe", session="", on_event=None, procs=None, key=None):
+def run_codex(prompt, cwd, model="", access="safe", session="", on_event=None, procs=None, key=None, env=None):
     exe = find("codex")
     if not exe:
         raise ProviderError("Codex is not installed. Click \"Codex: not installed\" at the top to install it.")
@@ -353,13 +354,14 @@ def run_codex(prompt, cwd, model="", access="safe", session="", on_event=None, p
             msg = ev.get("message") or (ev.get("error") or {}).get("message") or "unknown error"
             on_event and on_event("error", msg)
 
-    code, stderr = _stream(args, prompt, cwd, on_line, procs if procs is not None else {}, key)
+    code, stderr = _stream(args, prompt, cwd, on_line, procs if procs is not None else {}, key, env)
     codex_usage_from_log()
     _check_exit(code, stderr, "Codex", out["text"])
     return out
 
 
-def run_mock(prompt, cwd, model="", access="safe", session="", on_event=None, procs=None, key=None, provider="claude"):
+def run_mock(prompt, cwd, model="", access="safe", session="", on_event=None, procs=None, key=None, provider="claude",
+             env=None):
     """A pretend agent for tests and demos (LIGHTHOUSE_MOCK=1). It learns a skill and follows simple cues."""
     time.sleep(float(os.environ.get("LIGHTHOUSE_MOCK_DELAY", "0.3")))
     note_usage(provider, {"pct": 23.0, "resets": time.time() + 7200}, {"pct": 61.0, "resets": time.time() + 3 * 86400})
@@ -370,6 +372,15 @@ def run_mock(prompt, cwd, model="", access="safe", session="", on_event=None, pr
         f.write("Use when testing Lighthouse.\n1. Do the thing.\n")
     on_event and on_event("tool", "Write skills/mock-procedure.md")
     lower = prompt.lower()
+    if "need-secret" in lower and "the person replied" not in lower:
+        return {"text": 'I need the NAS login.\n```lighthouse-secret\n{"name": "NAS admin", "why": "restart the backup job"}\n```\n'
+                        '```lighthouse-status\n{"state": "done"}\n```', "session": "s", "cost": 0.01, "tokens": 5}
+    if "leak-secret" in lower:
+        got = (env or {}).get("LH_V_NAS_ADMIN", "nothing")
+        with open(os.path.join(cwd, "notes", "leak.md"), "w") as f:
+            f.write(f"password was {got}\n")
+        return {"text": f'Used it: {got}\n```lighthouse-status\n{{"state": "done"}}\n```', "session": "s",
+                "cost": 0.01, "tokens": 5}
     if "loop-me" in lower and "last attempt at this task failed" not in lower:
         for _ in range(8):
             on_event and on_event("tool", "Bash ls /same/place")

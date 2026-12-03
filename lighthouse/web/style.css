@@ -314,3 +314,7 @@ table.models select { width: 100%; min-height: 30px; padding: 3px 6px; border: v
 .briefing h5 { margin: 10px 0 3px; font-size: .9rem; }
 .briefing p { margin: 2px 0; }
 .briefing .pt { padding-left: 4px; }
+table.vault td.row { display: table-cell; white-space: nowrap; }
+table.vault td.row .pill { margin-right: 4px; }
+.pill.danger { color: var(--bad); }
+.ask.keeper { border-color: var(--hot); }

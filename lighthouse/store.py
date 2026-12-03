@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS log (
 CREATE INDEX IF NOT EXISTS log_task ON log(task_id);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, created REAL NOT NULL, expires REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS vault_log (id INTEGER PRIMARY KEY, ts REAL NOT NULL, secret TEXT NOT NULL,
+                                      agent TEXT NOT NULL, task_id INTEGER, action TEXT NOT NULL);
 """
 
 # Columns added after 0.1.0. Older databases get them on start.
@@ -226,6 +228,24 @@ class Store:
     def log(self, task_id, kind, text):
         self._run("INSERT INTO log(task_id, ts, kind, text) VALUES (?,?,?,?)",
                   (task_id, time.time(), kind, str(text)[:4000]))
+
+    def vault_log(self, secret, agent, task_id, action):
+        self._run("INSERT INTO vault_log(ts, secret, agent, task_id, action) VALUES (?,?,?,?,?)",
+                  (time.time(), secret, agent, task_id, action))
+
+    def vault_history(self, limit=100):
+        return self._all("SELECT * FROM vault_log ORDER BY id DESC LIMIT ?", (limit,))
+
+    def scrub_log(self, task_id, pairs):
+        """Blanks secret values out of a task's activity log."""
+        from .vault import scrub
+        with self.lock:
+            rows = self.db.execute("SELECT id, text FROM log WHERE task_id=?", (task_id,)).fetchall()
+            for r in rows:
+                new = scrub(r["text"], pairs)
+                if new != r["text"]:
+                    self.db.execute("UPDATE log SET text=? WHERE id=?", (new, r["id"]))
+            self.db.commit()
 
     def task_log(self, task_id):
         return self._all("SELECT ts, kind, text FROM log WHERE task_id=? ORDER BY id", (task_id,))

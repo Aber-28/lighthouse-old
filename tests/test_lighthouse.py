@@ -422,6 +422,44 @@ class LighthouseTest(unittest.TestCase):
         pr.USAGE.clear()
         self.assertGreater(self.app.engine.reset_time("claude"), time.time() + 3 * 3600 - 5)
 
+    def test_dungeon_keeper(self):
+        ops = self.role("Ops")
+        sid = self.call("/api/vault/secret", {"name": "NAS admin", "username": "root", "value": "hunter2-long-pw"})["id"]
+        v = self.call("/api/vault")
+        self.assertNotIn("hunter2", json.dumps(v))                         # values never leave unless you ask
+        # an agent asks for a secret it may not use yet: you're asked
+        tid = self.call("/api/tasks", {"title": "need-secret for backups", "role_id": ops["id"]})["id"]
+        t = self.wait(tid, "needs_you")
+        self.assertEqual(t["payload"]["keeper"]["sid"], sid)
+        self.call(f"/api/tasks/{tid}/answer", {"choice": "always", "approve": True})
+        self.wait(tid, "done")
+        self.assertEqual(self.call("/api/vault")["secrets"][0]["grants"][str(ops["id"])], "always")
+        # a run gets the value in its commands, and anything it writes is blanked out
+        tid2 = self.call("/api/tasks", {"title": "leak-secret please", "role_id": ops["id"]})["id"]
+        t2 = self.wait(tid2, "done")
+        self.assertNotIn("hunter2", t2["output"])
+        self.assertIn("[secret: NAS admin]", t2["output"])
+        self.assertFalse(any("hunter2" in l["text"] for l in t2["log"]))
+        with open(os.path.join(self.app.engine.workspace(ops), "notes", "leak.md")) as f:
+            self.assertNotIn("hunter2", f.read())
+        self.assertEqual(self.call("/api/vault/reveal", {"id": sid})["value"], "hunter2-long-pw")
+        actions = [l["action"] for l in self.call("/api/vault")["log"]]
+        self.assertIn("used", actions)
+        self.assertIn("allowed always", actions)
+        # supervised agents are always asked
+        self.call("/api/settings", {"access_default": "strict"})
+        self.assertEqual(self.app.engine.secrets_for(self.app.store.role(ops["id"]), {"payload": {}}), [])
+
+    def test_vault_passphrase(self):
+        self.call("/api/vault/secret", {"name": "Router", "value": "abcd-1234"})
+        self.call("/api/vault/passphrase", {"passphrase": "short"}, expect=400)
+        self.call("/api/vault/passphrase", {"passphrase": "a long passphrase"})
+        self.call("/api/vault/lock", {})
+        self.assertTrue(self.call("/api/vault")["locked"])
+        self.call("/api/vault/unlock", {"passphrase": "wrong passphrase!"}, expect=400)
+        self.call("/api/vault/unlock", {"passphrase": "a long passphrase"})
+        self.assertEqual(self.call("/api/vault")["secrets"][0]["name"], "Router")
+
     def test_parse_blocks(self):
         text = 'Hi\n```lighthouse-task\n{"role":"Ops","title":"t"}\n```\n```lighthouse-status\n{"state":"done"}\n```'
         clean, handoffs, status = parse_blocks(text)

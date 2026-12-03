@@ -94,6 +94,9 @@ class App:
         self.store = Store(os.path.join(home, "lighthouse.db"))
         self.engine = Engine(self.store, home)
         self.tools = Tools(home)
+        from .vault import Vault
+        self.vault = Vault(home)
+        self.engine.vault = self.vault
         self.updater = Updater()
         providers.USAGE.update(self.store.get("usage", {}))   # last known figures, until the next run updates them
         self.saved_usage = json.dumps(providers.USAGE, sort_keys=True)
@@ -111,7 +114,8 @@ class App:
                 "rollback": s.get("rollback_note", ""),
                 "meeting_on": s.get("meeting_on", True), "meeting_time": s.get("meeting_time", "08:30"),
                 "briefing": self.engine.latest_briefing(), "meeting_busy": getattr(self.engine, "_meeting_busy", False),
-                "meeting_error": s.get("meeting_error", "")}
+                "meeting_error": s.get("meeting_error", ""),
+                "vault_locked": self.vault.locked}
 
     def check_usage(self, cli):
         """Runs a tiny request so the AI reports its current limits (uses a sliver of the quota)."""
@@ -251,6 +255,10 @@ def make_handler(app):
                     return self._send(404, {"error": "No such task"})
                 task["log"] = app.store.task_log(task["id"])
                 return self._send(200, task)
+            if url.path == "/api/vault":
+                v = app.vault
+                return self._send(200, {"locked": v.locked, "mode": v.mode, "secrets": v.listing(),
+                                        "log": app.store.vault_history(60)})
             if url.path == "/api/briefings":
                 return self._send(200, list(reversed(app.store.get("briefings", []))))
             m = re.fullmatch(r"/avatars/(\d+)", url.path)
@@ -356,6 +364,33 @@ def make_handler(app):
             m = re.fullmatch(r"/api/usage/(claude|codex)", path)
             if m:
                 app.check_usage(m.group(1))
+                return self._send(200, {"ok": True})
+            m = re.fullmatch(r"/api/vault/(secret|delete|reveal|grant|unlock|passphrase|lock)", path)
+            if m:
+                from .vault import VaultError
+                v, what = app.vault, m.group(1)
+                try:
+                    if what == "secret":
+                        sid = v.save_secret(body.get("name", ""), body.get("value") or None, body.get("username", ""),
+                                            body.get("note", ""), body.get("id") or None)
+                        return self._send(200, {"id": sid})
+                    if what == "delete":
+                        v.delete_secret(str(body.get("id", "")))
+                    elif what == "reveal":
+                        value = v.reveal(str(body.get("id", "")))
+                        app.store.vault_log(next((x["name"] for x in v.listing() if x["id"] == body.get("id")), "?"),
+                                            "you", None, "shown to you")
+                        return self._send(200, {"value": value})
+                    elif what == "grant":
+                        v.grant(str(body.get("id", "")), int(body.get("role_id") or 0), str(body.get("how", "")))
+                    elif what == "unlock":
+                        v.unlock(str(body.get("passphrase", "")))
+                    elif what == "passphrase":
+                        v.set_passphrase(str(body.get("passphrase", "")))
+                    else:
+                        v.lock_now()
+                except VaultError as err:
+                    return self._send(400, {"error": str(err)})
                 return self._send(200, {"ok": True})
             if path == "/api/meeting":
                 e.hold_meeting_later(force=True)

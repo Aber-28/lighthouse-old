@@ -244,6 +244,14 @@ function render() {
   const focused = document.activeElement?.dataset?.note;
   const waiting = state.tasks.filter((t) => t.status === 'needs_you');
   $('#approvals').innerHTML = waiting.map((t) => {
+    if (t.payload?.keeper) return `<div class="card ask keeper">
+      <div class="small muted">#${t.id} · ${esc(t.title)}</div>
+      <div class="question">${esc(t.question)}</div>
+      ${t.payload.keeper.sid ? `<div class="row gap6 wrap"><button class="primary grow" data-choice="once" data-answer="${t.id}">Allow once</button>
+        <button class="ghost grow" data-choice="always" data-answer="${t.id}">Always allow</button>
+        <button class="ghost danger" data-choice="deny" data-answer="${t.id}">Deny</button></div>`
+      : `<div class="row gap6 wrap"><button class="ghost" data-open-vault>Open the vault</button><button class="primary grow" data-choice="once" data-answer="${t.id}">It's added, go ahead</button>
+        <button class="ghost danger" data-choice="deny" data-answer="${t.id}">Deny</button></div>`}</div>`;
     if (t.payload?.retry_ask) return `<div class="card ask">
       <div class="small muted">#${t.id} · ${esc(roleName(t.role_id))} · ${esc(t.title)}</div>
       <div class="question">${esc(t.question)}</div>
@@ -588,9 +596,65 @@ let pending = { settings: {}, models: {} };
 const isDirty = () => Object.keys(pending.settings).length > 0 || Object.keys(pending.models).length > 0 || setNames !== null;
 function markDirty() { const u = $('#unsaved'); if (u) u.hidden = !isDirty(); }
 const pendingRole = (r) => ({ ...r, ...(pending.models[r.id] || {}) });
+// The Dungeon Keeper's vault. Changes here save straight away.
+let vault = null, vaultEdit = null;
+async function loadVault() { vault = await api('/api/vault'); $('#settings').dataset.last = ''; renderSettings(); }
+function vaultSection() {
+  if (!vault) { loadVault(); return '<p class="muted">Opening the vault…</p>'; }
+  const v = vault, ACC = [['', 'No'], ['ask', 'Ask me'], ['always', 'Always']];
+  if (v.locked) return `<h4>Vault: the Dungeon Keeper</h4><p>The vault is locked. Type its passphrase to let the Dungeon Keeper hand out secrets again.</p>
+    <div class="row gap8"><input id="v-pass" type="password" class="note" placeholder="Vault passphrase" autocomplete="current-password"><button class="primary" data-vault="unlock">Unlock</button></div>`;
+  const e = vaultEdit || {};
+  return `<h4>Vault: the Dungeon Keeper</h4>
+    <p class="small muted">The Dungeon Keeper is part of Lighthouse, not an AI. It keeps your passwords, tokens and keys encrypted on this server. Agents never see a value: the Keeper puts it into the commands that need it, and blanks it out of anything an agent writes. Changes here save straight away.</p>
+    <table class="models vault"><thead><tr><th>Secret</th>${state.roles.map((r) => `<th>${esc(r.name)}</th>`).join('')}<th></th></tr></thead><tbody>
+    ${v.secrets.map((x) => `<tr><td><b>${esc(x.name)}</b>${x.username ? `<br><span class="small muted">user: ${esc(x.username)}</span>` : ''}${x.note ? `<br><span class="small muted">${esc(x.note)}</span>` : ''}</td>
+      ${state.roles.map((r) => `<td><select data-vault-grant="${x.id}" data-role-id="${r.id}" aria-label="${esc(r.name)} access to ${esc(x.name)}">${ACC.map(([k, l]) => `<option value="${k}" ${(x.grants[r.id] || '') === k ? 'selected' : ''}>${l}</option>`).join('')}</select></td>`).join('')}
+      <td class="row gap6"><button class="pill" data-vault="show" data-id="${x.id}">Show</button><button class="pill" data-vault="edit" data-id="${x.id}">Edit</button><button class="pill danger" data-vault="delete" data-id="${x.id}">Delete</button></td></tr>`).join('')
+      || `<tr><td colspan="${state.roles.length + 2}" class="muted small">No secrets yet. Add one below.</td></tr>`}
+    </tbody></table>
+    <p class="small muted">"Ask me" means the Keeper asks you each time (allow once, always, or deny). Supervised agents are always asked.</p>
+    <h4>${e.id ? 'Edit ' + esc(e.name) : 'Add a secret'}</h4>
+    <div class="form">
+      <div class="row"><label>Name <input id="v-name" maxlength="60" placeholder="NAS admin" value="${esc(e.name || '')}"></label>
+        <label>Username (optional) <input id="v-user" maxlength="200" autocomplete="off" value="${esc(e.username || '')}"></label></div>
+      <label>${e.id ? 'New password, token or key (leave empty to keep it)' : 'Password, token or key'} <input id="v-value" type="password" autocomplete="new-password"></label>
+      <label>Note (optional) <input id="v-note" maxlength="500" placeholder="What it's for" value="${esc(e.note || '')}"></label>
+      <div class="row end gap8">${e.id ? '<button class="ghost" data-vault="cancel-edit">Cancel</button>' : ''}<button class="primary" data-vault="save">${e.id ? 'Save secret' : 'Add secret'}</button></div>
+    </div>
+    <h4>Unlocking</h4>
+    <p class="small">${v.mode === 'auto' ? 'The vault unlocks by itself when Lighthouse starts, so agents can use secrets while you are away. Anyone with full access to this server could also open it.' : 'The vault needs your passphrase after every restart. Safer, but agents cannot use secrets until you unlock it.'}</p>
+    <div class="row gap8 wrap">${v.mode === 'auto'
+      ? '<input id="v-newpass" type="password" class="note" style="flex:1" placeholder="New vault passphrase (10+ characters)" autocomplete="new-password"><button class="ghost" data-vault="passphrase">Use a passphrase</button>'
+      : '<button class="ghost" data-vault="auto">Switch to unlocking by itself</button><button class="ghost" data-vault="lock">Lock now</button>'}</div>
+    <h4>Recent use</h4>
+    <div class="small log">${v.log.map((l) => `<div><span class="muted mono">${new Date(l.ts * 1000).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</span> ${esc(l.agent)} · ${esc(l.secret)} · ${esc(l.action)}${l.task_id ? ` · task #${l.task_id}` : ''}</div>`).join('') || '<span class="muted">Nothing yet.</span>'}</div>`;
+}
+async function vaultAction(el, d) {
+  const act = d.vault;
+  if (act === 'unlock') await api('/api/vault/unlock', { passphrase: $('#v-pass').value });
+  else if (act === 'save') {
+    await api('/api/vault/secret', { id: vaultEdit?.id, name: $('#v-name').value, username: $('#v-user').value, value: $('#v-value').value, note: $('#v-note').value });
+    vaultEdit = null;
+  } else if (act === 'edit') vaultEdit = vault.secrets.find((x) => x.id === d.id);
+  else if (act === 'cancel-edit') vaultEdit = null;
+  else if (act === 'delete') { if (!confirm('Delete this secret? Agents will no longer be able to use it.')) return; await api('/api/vault/delete', { id: d.id }); }
+  else if (act === 'show') {
+    const { value } = await api('/api/vault/reveal', { id: d.id });
+    el.textContent = 'Shown'; alert(value);   // shown only to you, and logged
+  } else if (act === 'passphrase') { await api('/api/vault/passphrase', { passphrase: $('#v-newpass').value }); alert('Done. The vault now needs this passphrase after every restart. Keep it somewhere safe: without it the secrets cannot be recovered.'); }
+  else if (act === 'auto') { if (!confirm('Unlock the vault by itself at start? Anyone with full access to this server could then open it.')) return; await api('/api/vault/passphrase', { passphrase: '' }); }
+  else if (act === 'lock') await api('/api/vault/lock', {});
+  await loadVault(); lastJson = ''; refresh();
+}
+document.addEventListener('change', async (ev) => {
+  const sel = ev.target.closest('[data-vault-grant]'); if (!sel) return;
+  try { await api('/api/vault/grant', { id: sel.dataset.vaultGrant, role_id: +sel.dataset.roleId, how: sel.value }); await loadVault(); } catch (e) { alert(e.message); }
+});
+
 // Settings is split into sections, chosen from the list on the left.
 let settingsTab = 'team';
-const SECTIONS = [['team', 'Team'], ['safety', 'Safety'], ['names', 'Agent names'], ['look', 'Appearance'], ['ai', 'AI and sign-in'], ['account', 'Account'], ['updates', 'Updates']];
+const SECTIONS = [['team', 'Team'], ['vault', 'Vault'], ['safety', 'Safety'], ['names', 'Agent names'], ['look', 'Appearance'], ['ai', 'AI and sign-in'], ['account', 'Account'], ['updates', 'Updates']];
 function aiSelect(r) {
   return `<select data-m="provider" aria-label="AI for ${esc(r.name)}">${[['auto', 'Auto'], ['claude', 'Claude Code'], ['codex', 'Codex']]
     .map(([k, l]) => `<option value="${k}" ${r.provider === k ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
@@ -624,6 +688,7 @@ function settingsSection(tab) {
       <label class="check"><input type="checkbox" id="s-meet-on" ${(pending.settings.meeting_on ?? s.meeting_on) ? 'checked' : ''}> Hold a daily meeting</label>
       <label class="row gap6 small">at <input type="time" id="s-meet-time" value="${esc(pending.settings.meeting_time ?? s.meeting_time)}" class="note" style="width:auto"></label>
     </div>`;
+  if (tab === 'vault') return vaultSection();
   if (tab === 'safety') return `<h4>Safety</h4>
     <div class="form">
       <label>Attempts before asking you <input type="number" id="s-attempts" min="1" max="10" value="${pending.settings.max_attempts ?? s.max_attempts}"></label>
@@ -923,7 +988,7 @@ document.addEventListener('click', async (ev) => {
     else if (el.id === 'open-update') { renderUpdate(); $('#update-dialog').showModal(); checkUpdate(); }
     else if ('updateCheck' in d) checkUpdate();
     else if ('updateApply' in d) { el.disabled = true; applyUpdate(); }
-    else if (d.settingsTab) { settingsTab = d.settingsTab; $('#settings').dataset.last = ''; renderSettings(); }
+    else if (d.settingsTab) { settingsTab = d.settingsTab; if (d.settingsTab === 'vault') vault = null; $('#settings').dataset.last = ''; renderSettings(); }
     else if ('openUpdate' in d) { $('#settings-dialog').close(); $('#open-update').click(); }
     else if ('allAuto' in d) {
       for (const r of state.roles) pending.models[r.id] = { provider: 'auto', model: 'auto', backup_model: 'auto' };
@@ -945,7 +1010,9 @@ document.addEventListener('click', async (ev) => {
       await refresh();
     }
     else if (d.skill) showSkill(+d.skillRole, d.skill);
-    else if (d.choice) { el.disabled = true; await api(`/api/tasks/${d.answer}/answer`, { choice: d.choice, approve: d.choice !== 'stop' }); refresh(); }
+    else if (d.choice) { el.disabled = true; await api(`/api/tasks/${d.answer}/answer`, { choice: d.choice, approve: !['stop', 'deny'].includes(d.choice) }); refresh(); }
+    else if ('openVault' in d) { $('#open-settings').click(); settingsTab = 'vault'; $('#settings').dataset.last = ''; renderSettings(); }
+    else if (d.vault) await vaultAction(el, d);
     else if (d.approve || d.decline) {
       const id = +(d.approve || d.decline);
       const note = document.querySelector(`[data-note="${id}"]`)?.value || '';
