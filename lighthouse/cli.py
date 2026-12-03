@@ -83,6 +83,27 @@ def cmd_token(a):
         print("Note: Lighthouse is set to this computer only. Re-run the installer with --lan to open it to the network.")
 
 
+def cmd_password(a):
+    """Create the account or set a new password, from the Lighthouse computer itself."""
+    import getpass
+
+    from .server import hash_password, home_dir
+    from .store import Store
+    store = Store(os.path.join(home_dir(), "lighthouse.db"))
+    acc = store.get("account")
+    user = input(f"Username [{acc['username']}]: " if acc else "Username: ").strip() or (acc or {}).get("username", "")
+    if not user:
+        print("No username given.")
+        return 1
+    pw = getpass.getpass("New password (8+ characters): ")
+    if len(pw) < 8 or pw != getpass.getpass("Again: "):
+        print("Too short, or the two didn't match. Nothing changed.")
+        return 1
+    store.set("account", {"username": user, **hash_password(pw)})
+    store.drop_session()
+    print(f"Done. Sign in as {user}. Other devices have been signed out.")
+
+
 def cmd_uninstall(a):
     if has_service():
         systemctl("disable", "--now", "lighthouse")
@@ -111,6 +132,7 @@ def main(argv=None):
     sub.add_parser("logs", help="follow the service log").set_defaults(fn=cmd_logs)
     sub.add_parser("update", help="get the newest version and restart").set_defaults(fn=cmd_update)
     sub.add_parser("token", help="show the link and access code for other devices").set_defaults(fn=cmd_token)
+    sub.add_parser("password", help="set the username and password for signing in").set_defaults(fn=cmd_password)
     u = sub.add_parser("uninstall", help="remove Lighthouse (keeps your data unless --purge)")
     u.add_argument("--purge", action="store_true")
     u.set_defaults(fn=cmd_uninstall)

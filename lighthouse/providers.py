@@ -248,7 +248,7 @@ def run_codex(prompt, cwd, model="", access="safe", session="", on_event=None, p
     return out
 
 
-def run_mock(prompt, cwd, model="", access="safe", session="", on_event=None, procs=None, key=None):
+def run_mock(prompt, cwd, model="", access="safe", session="", on_event=None, procs=None, key=None, provider="claude"):
     """A pretend agent for tests and demos (LIGHTHOUSE_MOCK=1). It learns a skill and follows simple cues."""
     time.sleep(float(os.environ.get("LIGHTHOUSE_MOCK_DELAY", "0.3")))
     on_event and on_event("tool", "Read skills/")
@@ -258,6 +258,20 @@ def run_mock(prompt, cwd, model="", access="safe", session="", on_event=None, pr
         f.write("Use when testing Lighthouse.\n1. Do the thing.\n")
     on_event and on_event("tool", "Write skills/mock-procedure.md")
     lower = prompt.lower()
+    if "limit-me" in lower and provider == "claude":
+        raise ProviderError("Claude AI usage limit reached")
+    if "pick one name for an ai teammate" in lower:
+        return {"text": "Mock Name", "session": "", "cost": 0, "tokens": 1}
+    if "reviewing a teammate" in lower:
+        verdict = "changes" if "needs-fix" in lower and "already did this task once" not in lower else "pass"
+        return {"text": 'Looks fine.\n```lighthouse-status\n{"state": "done", "verdict": "%s", "notes": "Fix it"}\n```' % verdict,
+                "session": "", "cost": 0.01, "tokens": 10}
+    if "make-file" in lower:
+        with open(os.path.join(cwd, f"out-{int(time.time() * 1000)}.txt"), "w") as f:
+            f.write("work\n")
+    if "hire-someone" in lower:
+        return {"text": 'We need help.\n```lighthouse-hire\n{"title": "Network Engineer", "job": "Fixes networks", "provider": "codex", "why": "Nobody knows networks"}\n```\n```lighthouse-status\n{"state": "done"}\n```',
+                "session": "s", "cost": 0.01, "tokens": 10}
     if "the person replied" in lower:
         text = 'Thanks, carrying on. Done.\n```lighthouse-status\n{"state": "done"}\n```'
     elif "ask-me" in lower:
@@ -277,7 +291,7 @@ RUNNERS = {"claude": run_claude, "codex": run_codex}
 
 def runner(provider):
     if os.environ.get("LIGHTHOUSE_MOCK") == "1":
-        return run_mock
+        return lambda *a, **k: run_mock(*a, provider=provider, **k)
     if provider not in RUNNERS:
         raise ProviderError(f"Unknown AI '{provider}'. Use claude or codex.")
     return RUNNERS[provider]

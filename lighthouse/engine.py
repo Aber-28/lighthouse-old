@@ -1,5 +1,8 @@
-"""The engine: one worker per role takes queued tasks, runs them on the role's AI,
-saves what it learned as skills, routes hand-offs and stops for your approval."""
+"""The engine: one worker per role takes queued tasks and runs them on the role's AI.
+
+Around each run it: keeps a handover note so Claude and Codex can take over from each other, retries
+hiccups, saves what the agent learned as skills, routes hand-offs and hires, keeps code work on its own
+git branch for review, and stops for your approval when needed."""
 
 import json
 import os
@@ -8,9 +11,19 @@ import threading
 import time
 import traceback
 
+from . import gitops, names, providers
 from .providers import ProviderError, runner
 
-BLOCK = re.compile(r"```(lighthouse-task|lighthouse-status)\s*\n(.*?)```", re.S)
+BLOCK = re.compile(r"```(lighthouse-task|lighthouse-status|lighthouse-hire)\s*\n(.*?)```", re.S)
+OTHER = {"claude": "codex", "codex": "claude"}
+NAMES = {"claude": "Claude Code", "codex": "Codex"}
+
+LIMIT_WORDS = ("usage limit", "rate limit", "limit reached", "hit your limit", "429", "quota", "credit balance",
+               "out of credits", "too many requests")
+AUTH_WORDS = ("not signed in", "401", "unauthorized", "unauthorised", "please log in", "please login",
+              "login expired", "token expired", "invalid api key", "authentication")
+TRANSIENT_WORDS = ("overloaded", "529", "503", "502", "timed out", "timeout", "econnreset", "connection reset",
+                   "network", "temporarily unavailable")
 
 
 def slug(text):
@@ -18,34 +31,57 @@ def slug(text):
 
 
 def parse_blocks(text):
-    """Returns (clean_text, handoffs, status) from an agent's reply."""
-    handoffs, status = [], None
+    """Returns (clean_text, handoffs, status) from an agent's reply. Hires come back via parse_all."""
+    clean, handoffs, _, status = parse_all(text)
+    return clean, handoffs, status
+
+
+def parse_all(text):
+    handoffs, hires, status = [], [], None
     for kind, body in BLOCK.findall(text or ""):
         try:
             data = json.loads(body)
         except ValueError:
             continue
-        if kind == "lighthouse-task" and isinstance(data, dict) and data.get("title"):
+        if not isinstance(data, dict):
+            continue
+        if kind == "lighthouse-task" and data.get("title"):
             handoffs.append(data)
-        elif kind == "lighthouse-status" and isinstance(data, dict):
+        elif kind == "lighthouse-hire" and data.get("title"):
+            hires.append(data)
+        elif kind == "lighthouse-status":
             status = data
     clean = BLOCK.sub("", text or "").strip()
-    return clean, handoffs, status
+    return clean, handoffs, hires, status
+
+
+def classify(message):
+    low = message.lower()
+    if any(w in low for w in LIMIT_WORDS):
+        return "limit"
+    if any(w in low for w in AUTH_WORDS):
+        return "auth"
+    if any(w in low for w in TRANSIENT_WORDS):
+        return "transient"
+    return "other"
 
 
 class Engine:
     def __init__(self, store, home):
         self.store = store
         self.home = home
-        self.busy = {}    # role_id -> task_id
-        self.procs = {}   # task_id -> running process
+        self.busy = {}      # role_id -> task_id
+        self.procs = {}     # task_id -> running process
+        self.limited = {}   # provider -> time its usage limit is expected to reset
         self.lock = threading.Lock()
         self.running = False
+        self.retry_pause = 10
 
     # Folders
     def workspace(self, role):
-        ws = os.path.join(self.home, "workspaces", slug(role["name"]))
+        ws = os.path.join(self.home, "workspaces", f"role-{role['id']}")
         os.makedirs(os.path.join(ws, "skills"), exist_ok=True)
+        os.makedirs(os.path.join(ws, "notes"), exist_ok=True)
         return ws
 
     def skills(self, role):
@@ -62,6 +98,19 @@ class Engine:
 
     def _snapshot(self, role):
         return {s["name"]: s["mtime"] for s in self.skills(role)}
+
+    # Naming
+    def name_for(self, title, job, exclude_id=None):
+        taken = [r["name"] for r in self.store.roles() if r["id"] != exclude_id]
+        return names.suggest(self.store.get("name_theme", "jobs"), self.store.get("name_custom", ""),
+                             title, job, taken)
+
+    def rename_all(self):
+        """Give every role a name from the chosen theme (runs in the background)."""
+        for r in self.store.roles():
+            name = self.name_for(r["title"], r["job"], exclude_id=r["id"])
+            if name and name != r["name"]:
+                self.store.save_role({"name": name}, r["id"])
 
     # Loop
     def start(self):
@@ -94,19 +143,42 @@ class Engine:
         try:
             self.run_task(role, task)
         except ProviderError as e:
-            self.store.log(task["id"], "error", str(e))
-            self.store.update_task(task["id"], status="failed", output=str(e))
+            self._fail(task["id"], str(e))
         except Exception as e:
             traceback.print_exc()
-            self.store.log(task["id"], "error", f"Unexpected error: {e}")
-            self.store.update_task(task["id"], status="failed", output=f"Unexpected error: {e}")
+            self._fail(task["id"], f"Something went wrong inside Lighthouse: {e}")
         finally:
             with self.lock:
                 self.busy.pop(role["id"], None)
 
+    def _fail(self, tid, msg):
+        self.store.log(tid, "error", msg)
+        self.store.update_task(tid, status="failed", output=msg)
+
+    # Which AI runs this turn
+    def limited_now(self, provider):
+        until = self.limited.get(provider, 0)
+        if until and until < time.time():
+            self.limited.pop(provider, None)
+            return False
+        return bool(until)
+
+    def pick_provider(self, role):
+        want = role["provider"]
+        other = OTHER[want]
+        usable = lambda p: not self.limited_now(p) and providers.signin(p)["ok"]  # noqa: E731
+        if usable(want):
+            return want, ""
+        if usable(other):
+            why = "has hit its usage limit" if self.limited_now(want) else "is not signed in"
+            return other, f"{NAMES[want]} {why}, so {NAMES[other]} is doing this step"
+        return want, ""
+
     # One task
     def run_task(self, role, task):
         tid = task["id"]
+        if task["kind"] == "review":
+            return self.run_review(role, task)
         budget = role["budget"] or 0
         if budget > 0 and not task["allow_over"]:
             spent = self.store.spent_this_month(role["id"])
@@ -117,11 +189,13 @@ class Engine:
                 return
 
         ws = self.workspace(role)
+        branch = ""
+        if role["review"] and gitops.available():
+            branch = task["branch"] or f"task-{tid}"
+            gitops.checkout_task(ws, branch)
+            if branch != task["branch"]:
+                self.store.update_task(tid, branch=branch)
         before = self._snapshot(role)
-        resuming = bool(task["answer"] and task["session"])
-        prompt = self.resume_prompt(task) if resuming else self.prompt(role, task)
-        self.store.log(tid, "start", f"{role['name']} started on {role['provider']}"
-                       + (f" ({role['model']})" if role["model"] else "") + (" (continuing)" if resuming else ""))
 
         # Safe roles can't run commands that change things. When you approve a request,
         # that one follow-up turn runs with full access so the agent can do what you approved.
@@ -129,19 +203,57 @@ class Engine:
         if access != "full" and task["answer"].startswith("Approved"):
             access = "full"
             self.store.log(tid, "access", "You approved, so this turn runs with full access")
-        result = runner(role["provider"])(
-            prompt, ws, model=role["model"], access=access,
-            session=task["session"] if resuming else "",
-            on_event=lambda kind, text: self.store.log(tid, kind, text),
-            procs=self.procs, key=tid)
+
+        provider, why = self.pick_provider(role)
+        switched_note = why
+        tried = set()
+        result = None
+        for attempt in range(4):
+            tried.add(provider)
+            same_ai = provider == (task["provider_used"] or provider)
+            resuming = bool(task["answer"] and task["session"] and same_ai and not switched_note)
+            prompt = self.resume_prompt(task) if resuming else self.prompt(role, task, branch, switched_note)
+            self.store.log(tid, "start", f"{role['name']} is working on it with {NAMES[provider]}"
+                           + (" (continuing)" if resuming else "") + (f". {switched_note}." if switched_note else ""))
+            try:
+                result = runner(provider)(
+                    prompt, ws, model=role["model"] if provider == role["provider"] else "", access=access,
+                    session=task["session"] if resuming else "",
+                    on_event=lambda kind, text: self.store.log(tid, kind, text), procs=self.procs, key=tid)
+                break
+            except ProviderError as e:
+                if self.store.task(tid)["status"] == "failed":  # cancelled
+                    return
+                kind = classify(str(e))
+                other = OTHER[provider]
+                if kind == "limit":
+                    self.limited[provider] = time.time() + 3 * 3600
+                if kind in ("limit", "auth") and other not in tried and providers.signin(other)["ok"] \
+                        and not self.limited_now(other):
+                    switched_note = (f"{NAMES[provider]} stopped ({'usage limit reached' if kind == 'limit' else 'sign-in problem'}), "
+                                     f"so {NAMES[other]} is taking over from the handover note")
+                    self.store.log(tid, "switch", switched_note)
+                    provider = other
+                    continue
+                if kind == "transient" and attempt < 2:
+                    self.store.log(tid, "retry", f"A short hiccup ({str(e)[:120]}). Trying again.")
+                    time.sleep(self.retry_pause * (attempt + 1))
+                    continue
+                raise ProviderError(self.plain_error(kind, provider, str(e)))
+        if result is None:
+            raise ProviderError("The AI could not finish this task. Try again later.")
 
         if self.store.task(tid)["status"] == "failed":  # cancelled while running
             return
-        text, handoffs, status = parse_blocks(result["text"])
+        if branch:
+            gitops.save(ws, f"Task #{tid}: {task['title']}")
+        text, handoffs, hires, status = parse_all(result["text"])
         for h in handoffs:
             target = self.store.role_by_name(str(h.get("role", ""))) or role
             new_id = self.store.add_task(str(h["title"])[:200], str(h.get("details", "")), target["id"], parent_id=tid)
             self.store.log(tid, "handoff", f"Handed task #{new_id} to {target['name']}: {h['title']}")
+        for h in hires:
+            self.propose_hire(role, tid, h)
         for name, mtime in self._snapshot(role).items():
             if name not in before:
                 self.store.log(tid, "skill", f"{role['name']} learned skills/{name}")
@@ -149,62 +261,214 @@ class Engine:
                 self.store.log(tid, "skill", f"{role['name']} improved skills/{name}")
 
         state = (status or {}).get("state", "done")
-        fields = dict(output=text, session=result["session"] or task["session"],
+        fields = dict(output=text, session=result["session"] or "", provider_used=provider,
                       cost=task["cost"] + result["cost"], tokens=task["tokens"] + result["tokens"], answer="")
         if state in ("needs-you", "needs_you", "blocked"):
             q = (status.get("question") or status.get("reason") or "The agent needs your input.").strip()
             self.store.update_task(tid, status="needs_you", question=q, **fields)
             self.store.log(tid, "ask", q)
+        elif branch and gitops.diff(ws, branch)[1].strip():
+            self.store.update_task(tid, question="", **fields)
+            self.send_to_review(role, self.store.task(tid))
         else:
             self.store.update_task(tid, status="done", question="", **fields)
             self.store.log(tid, "done", "Finished")
 
-    def prompt(self, role, task):
-        team = "\n".join(f"- {r['name']}: {r['job']}" for r in self.store.roles() if r["id"] != role["id"]) or "- (nobody else yet)"
+    def plain_error(self, kind, provider, msg):
+        if kind == "limit":
+            return f"{NAMES[provider]} has reached its usage limit, and no other AI could take over. Try again later."
+        if kind == "auth":
+            return f"{NAMES[provider]} needs you to sign in again. Click it at the top of Lighthouse."
+        if kind == "transient":
+            return f"{NAMES[provider]} kept having connection problems. Try again in a few minutes."
+        return msg
+
+    # Hiring
+    def propose_hire(self, lead, tid, h):
+        title = str(h["title"]).strip()[:40]
+        payload = {"title": title, "job": str(h.get("job", ""))[:300],
+                   "provider": h.get("provider") if h.get("provider") in OTHER else lead["provider"],
+                   "name": names.clean(h.get("name", "")), "from_role": lead["id"]}
+        why = str(h.get("why", "")).strip()
+        q = f"{lead['name']} wants to hire a {title}" + (f": {why}" if why else ".")
+        hid = self.store.add_task(f"Hire a {title}", payload["job"], lead["id"], parent_id=tid, kind="hire",
+                                  payload=payload, status="needs_you", question=q)
+        self.store.log(hid, "ask", q)
+        self.store.log(tid, "hire", f"Asked you to approve hiring a {title}")
+
+    def hire(self, task):
+        p = task["payload"]
+        theme = self.store.get("name_theme", "jobs")
+        taken = [r["name"] for r in self.store.roles()]
+        name = p.get("name") if theme != "jobs" and p.get("name") and p["name"].lower() not in {t.lower() for t in taken} \
+            else self.name_for(p["title"], p["job"])
+        rid = self.store.save_role({"name": name, "title": p["title"], "job": p["job"], "provider": p["provider"],
+                                    "review": 1 if re.search(r"develop|engineer|code|program|script", p["title"] + p["job"], re.I) else 0})
+        self.store.update_task(task["id"], status="done", question="", output=f"Hired {name} as {p['title']}.")
+        self.store.log(task["id"], "done", f"Hired {name} as {p['title']}")
+        lead = self.store.role(p.get("from_role")) or self.store.lead()
+        if lead:
+            nid = self.store.add_task(f"{name} ({p['title']}) has joined", f"You hired {name} as {p['title']}. "
+                                      "Carry on with the plan and hand them their part.", lead["id"],
+                                      parent_id=task["parent_id"])
+            self.store.log(nid, "you", "Hire approved")
+        return rid
+
+    # Review
+    def reviewer_for(self, role):
+        roles = [r for r in self.store.roles() if r["id"] != role["id"]]
+        for test in (lambda r: "review" in r["title"].lower(),
+                     lambda r: not r["is_lead"] and r["provider"] != role["provider"],
+                     lambda r: not r["is_lead"], lambda r: True):
+            found = [r for r in roles if test(r)]
+            if found:
+                return found[0]
+        return None
+
+    def send_to_review(self, role, task):
+        reviewer = self.reviewer_for(role)
+        if not reviewer:
+            return self.ask_merge(task, "There is no teammate to review it.")
+        rid = self.store.add_task(f"Review: {task['title']}", "", reviewer["id"], parent_id=task["id"], kind="review",
+                                  payload={"of": task["id"], "role": role["id"]})
+        self.store.update_task(task["id"], status="review")
+        self.store.log(task["id"], "review", f"Sent to {reviewer['name']} for review (task #{rid})")
+
+    def run_review(self, reviewer, rtask):
+        of = self.store.task(rtask["payload"]["of"])
+        worker = self.store.role(rtask["payload"]["role"])
+        if not of or not worker:
+            return self.store.update_task(rtask["id"], status="done", output="Nothing to review any more.")
+        stat, diff = gitops.diff(self.workspace(worker), of["branch"])
+        prompt = f"""You are {reviewer['name']}, reviewing a teammate's work for Lighthouse.
+
+{worker['name']} ({worker['title']}) did task #{of['id']}: {of['title']}
+{of['details']}
+
+Their summary:
+{of['output']}
+
+What changed:
+{stat}
+
+```diff
+{diff}
+```
+
+Check that it does what the task asked, works, and is safe. Do not change any files.
+Reply with a short verdict for the person in plain, simple English (no code), then one block:
+```lighthouse-status
+{{"state": "done", "verdict": "pass"}}
+```
+or, if it needs fixing, {{"state": "done", "verdict": "changes", "notes": "exactly what to fix, for {worker['name']}"}}"""
+        provider, _ = self.pick_provider(reviewer)
+        self.store.log(rtask["id"], "start", f"{reviewer['name']} is reviewing it with {NAMES[provider]}")
+        result = runner(provider)(prompt, self.workspace(reviewer), model="", access="safe",
+                                  on_event=lambda k, t: self.store.log(rtask["id"], k, t), procs=self.procs,
+                                  key=rtask["id"])
+        text, _, _, status = parse_all(result["text"])
+        verdict = str((status or {}).get("verdict", "pass")).lower()
+        notes = str((status or {}).get("notes", "")).strip()
+        self.store.update_task(rtask["id"], status="done", output=text, cost=rtask["cost"] + result["cost"],
+                               tokens=rtask["tokens"] + result["tokens"], provider_used=provider)
+        if verdict.startswith("pass"):
+            self.store.log(of["id"], "review", f"{reviewer['name']} approved the work")
+            self.ask_merge(of, f"{reviewer['name']} reviewed it and it passed.")
+        elif of["rounds"] >= 2:
+            self.ask_merge(of, f"After two rounds {reviewer['name']} still wants changes: {notes or text[:300]}")
+        else:
+            self.store.log(of["id"], "review", f"{reviewer['name']} asked for changes: {notes or text[:300]}")
+            self.store.update_task(of["id"], status="queued", rounds=of["rounds"] + 1,
+                                   answer=f"Review: {reviewer['name']} asked for these changes: {notes or text}")
+
+    def ask_merge(self, task, why):
+        q = f"{why} Add these changes to the main version?"
+        payload = dict(task["payload"], merge=True)
+        self.store.update_task(task["id"], status="needs_you", question=q, payload=payload)
+        self.store.log(task["id"], "ask", q)
+
+    # Prompts
+    def prompt(self, role, task, branch="", switched=""):
+        team = "\n".join(f"- {r['name']} ({r['title']}): {r['job']}" for r in self.store.roles()
+                         if r["id"] != role["id"]) or "- (nobody else yet)"
         skills = "\n".join(f"- skills/{s['name']}: {s['about']}" for s in self.skills(role)) or "- (none yet)"
+        note = f"notes/task-{task['id']}.md"
         history = ""
-        if task["answer"]:  # answered, but the earlier session is gone: give the agent the whole story
+        if task["answer"].startswith("Review:"):
+            history = f"\nYou already did this task once. {task['answer'][len('Review: '):]}\nFix that.\n"
+        elif task["answer"]:  # answered, but the earlier session can't be resumed: give the whole story
             history = f"\nEarlier you asked: {task['question']}\nThe person replied: {task['answer']}\n"
+        takeover = (f"\nIMPORTANT: {switched}. Read ./{note} first and carry on from where it stopped. "
+                    "Don't redo finished steps.\n" if switched else "")
+        if os.path.exists(os.path.join(self.workspace(role), note)) and not switched:
+            takeover = f"\nThere is a handover note from earlier work on this task: read ./{note} first.\n"
         safety = ("You are in safe mode: you can read anything and edit files in this folder, but commands that "
                   "change things are blocked. When you need one, or anything risky or irreversible, stop and ask "
-                  "(status needs-you), saying exactly what you will run. If the person approves, your next turn "
-                  "can run it." if role["access"] != "full" else
+                  "(status needs-you), saying in plain words what you want to do. If the person approves, your "
+                  "next turn can do it." if role["access"] != "full" else
                   "You have full access. Still stop and ask (status needs-you) before anything irreversible.")
-        return f"""You are {role['name']}, part of a small AI team run by Lighthouse. Your job: {role['job']}.
+        lead = ""
+        if role["is_lead"]:
+            theme = names.theme_hint(self.store.get("name_theme", "jobs"), self.store.get("name_custom", ""))
+            lead = f"""
+# You are the Lead
+- Turn the person's goal into a short plan and hand each part to the teammate who fits best (lighthouse-task
+  blocks). Do small coordination yourself, but leave specialist work to specialists.
+- If nobody on the team fits a part, propose a hire. The person approves every hire:
+```lighthouse-hire
+{{"title": "Network Engineer", "job": "one line on what they do", "provider": "claude or codex", "why": "one plain sentence"{', "name": "a name from ' + theme + '"' if theme else ''}}}
+```
+- Keep the team small. Hire only when it clearly helps.
+"""
+        git = (f"\n- Your work is on its own copy (git branch {branch}) in this folder. Lighthouse saves it and a "
+               "teammate reviews it before it joins the main version. Don't switch branches.") if branch else ""
+        return f"""You are {role['name']}, the {role['title']} in a small AI team run by Lighthouse. Your job: {role['job']}.
 This folder is your own workspace and is kept between tasks.
-
+{takeover}
 Teammates you can hand work to:
 {team}
 
 Your skills (playbooks you wrote on earlier tasks, in ./skills/):
 {skills}
 Read any that fit before you start, and follow them.
-
+{lead}
 # Task #{task['id']}: {task['title']}
 {task['details'] or '(no extra details)'}
 {history}
 # Rules
-- {safety}
+- {safety}{git}
+- Keep a handover note in ./{note} up to date as you go: the goal, what is done, what is left, and anything
+  the next person needs. If you are interrupted, another AI continues from it.
 - When done, if you worked out a reusable way to do something, save it as a skill: create or improve one
   markdown file in ./skills/ named like `verb-noun.md`. Line 1: one sentence saying when to use it. Then
   the steps and any gotchas. Improve an existing skill rather than adding a near-copy.
 - To hand work to a teammate, add a block (complete instructions; they cannot see this conversation):
 ```lighthouse-task
-{{"role": "Developer", "title": "short title", "details": "full instructions"}}
+{{"role": "their name", "title": "short title", "details": "full instructions"}}
 ```
-- End your reply with a short summary for the person, then exactly one status block:
+- Talk to the person in plain, simple English, like a helpful colleague. No code, commands, file paths,
+  logs or technical jargon in what you say to them, unless they ask for it. Keep it short: what you did,
+  what you found, and what happens next.
+- End your reply with that short summary, then exactly one status block:
 ```lighthouse-status
 {{"state": "done"}}
 ```
-  Use {{"state": "needs-you", "question": "..."}} when you need their decision or approval to continue.
+  Use {{"state": "needs-you", "question": "..."}} (a plain-English question) when you need their decision or
+  approval to continue.
 """
 
     def resume_prompt(self, task):
+        if task["answer"].startswith("Review:"):
+            return f"""A teammate reviewed your work on task #{task['id']}. {task['answer'][len('Review: '):]}
+
+Make those fixes in this folder (same branch), update the handover note, and end with a short plain-English
+summary and one lighthouse-status block."""
         return f"""The person replied to your question ("{task['question']}"):
 {task['answer']}
 
-Continue task #{task['id']} with that in mind. Follow the same rules as before: save or improve skills in
-./skills/ if you learned something reusable, and end with a short summary and one lighthouse-status block."""
+Continue task #{task['id']} with that in mind. Follow the same rules as before: keep the handover note up to
+date, save or improve skills if you learned something reusable, talk in plain simple English, and end with a
+short summary and one lighthouse-status block."""
 
     # Actions from the UI
     def answer(self, task_id, approve, note=""):
@@ -213,15 +477,47 @@ Continue task #{task['id']} with that in mind. Follow the same rules as before: 
             return False
         text = ("Approved." if approve else "Declined. Do not do it; wrap up or suggest another way.") \
             + (f" {note.strip()}" if note.strip() else "")
-        if task["question"].startswith("Budget reached:"):
+        self.store.log(task_id, "you", text)
+        if task["kind"] == "hire":
+            if approve:
+                self.store.update_task(task_id, status="running", question="")  # naming can take a few seconds
+                threading.Thread(target=self._hire_safe, args=(task,), daemon=True).start()
+            else:
+                self.store.update_task(task_id, status="done", question="", output="Not hired.")
+                lead = self.store.role(task["payload"].get("from_role")) or self.store.lead()
+                if lead:
+                    self.store.add_task(f"Hire declined: {task['payload']['title']}",
+                                        "The person declined this hire" + (f": {note}" if note else "")
+                                        + ". Carry on with the team you have.", lead["id"], parent_id=task["parent_id"])
+        elif task["payload"].get("merge"):
+            role = self.store.role(task["role_id"])
+            payload = {k: v for k, v in task["payload"].items() if k != "merge"}
+            if approve and role:
+                try:
+                    gitops.merge(self.workspace(role), task["branch"], f"Task #{task_id}: {task['title']}")
+                    self.store.update_task(task_id, status="done", question="", payload=payload)
+                    self.store.log(task_id, "done", "Changes added to the main version")
+                except RuntimeError as e:
+                    self.store.update_task(task_id, status="failed", question="", payload=payload, output=str(e))
+                    self.store.log(task_id, "error", str(e))
+            else:
+                self.store.update_task(task_id, status="done", question="", payload=payload)
+                self.store.log(task_id, "done", "Changes kept aside, not added to the main version")
+        elif task["question"].startswith("Budget reached:"):
             if approve:
                 self.store.update_task(task_id, status="queued", question="", answer="", allow_over=1)
             else:
                 self.store.update_task(task_id, status="failed", output="Not run: monthly budget reached.")
         else:
             self.store.update_task(task_id, status="queued", answer=text)
-        self.store.log(task_id, "you", text)
         return True
+
+    def _hire_safe(self, task):
+        try:
+            self.hire(task)
+        except Exception as e:
+            traceback.print_exc()
+            self._fail(task["id"], f"Could not hire: {e}")
 
     def cancel(self, task_id):
         self.store.update_task(task_id, status="failed", output="Cancelled.")

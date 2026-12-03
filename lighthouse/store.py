@@ -1,5 +1,6 @@
-"""SQLite storage for roles, tasks and the activity log. One file, one lock."""
+"""SQLite storage: roles, tasks, activity log, settings and sign-in sessions. One file, one lock."""
 
+import json
 import sqlite3
 import threading
 import time
@@ -40,17 +41,33 @@ CREATE TABLE IF NOT EXISTS log (
   text TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS log_task ON log(task_id);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, created REAL NOT NULL, expires REAL NOT NULL);
 """
 
-DEFAULT_ROLES = [
-    ("Researcher", "Finds, checks and summarises information", "claude"),
-    ("Developer", "Writes, fixes and tests code and scripts", "codex"),
-    ("Ops", "Looks after servers and services on the homelab", "claude"),
+# Columns added after 0.1.0. Older databases get them on start.
+MIGRATIONS = [
+    ("roles", "title", "TEXT NOT NULL DEFAULT ''"),        # the job title (Researcher); `name` is the agent's own name
+    ("roles", "is_lead", "INTEGER NOT NULL DEFAULT 0"),
+    ("roles", "review", "INTEGER NOT NULL DEFAULT 0"),      # have a teammate review this role's finished work
+    ("tasks", "kind", "TEXT NOT NULL DEFAULT 'work'"),      # work | hire | review | merge
+    ("tasks", "payload", "TEXT NOT NULL DEFAULT '{}'"),
+    ("tasks", "branch", "TEXT NOT NULL DEFAULT ''"),
+    ("tasks", "rounds", "INTEGER NOT NULL DEFAULT 0"),      # review rounds so far
+    ("tasks", "provider_used", "TEXT NOT NULL DEFAULT ''"),
 ]
 
-TASK_FIELDS = ("title", "details", "role_id", "status", "question", "answer", "output",
-               "session", "cost", "tokens", "allow_over", "parent_id")
-ROLE_FIELDS = ("name", "job", "provider", "model", "access", "budget")
+DEFAULT_ROLES = [
+    # title, job, provider, is_lead, review
+    ("Lead", "Turns your goals into a plan, hands tasks to the team and hires new roles when needed", "claude", 1, 0),
+    ("Researcher", "Finds, checks and summarises information", "claude", 0, 0),
+    ("Developer", "Writes, fixes and tests code and scripts", "codex", 0, 1),
+    ("Ops", "Looks after servers and services on the homelab", "claude", 0, 0),
+]
+
+TASK_FIELDS = ("title", "details", "role_id", "status", "question", "answer", "output", "session", "cost",
+               "tokens", "allow_over", "parent_id", "kind", "payload", "branch", "rounds", "provider_used")
+ROLE_FIELDS = ("name", "title", "job", "provider", "model", "access", "budget", "is_lead", "review")
 
 
 class Store:
@@ -60,10 +77,15 @@ class Store:
         self.lock = threading.RLock()
         with self.lock:
             self.db.executescript(SCHEMA)
+            for table, col, decl in MIGRATIONS:
+                cols = {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")}
+                if col not in cols:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+            self.db.execute("UPDATE roles SET title=name WHERE title=''")
             if not self.db.execute("SELECT 1 FROM roles LIMIT 1").fetchone():
-                for name, job, provider in DEFAULT_ROLES:
-                    self.db.execute("INSERT INTO roles(name, job, provider, created) VALUES (?,?,?,?)",
-                                    (name, job, provider, time.time()))
+                for title, job, provider, lead, review in DEFAULT_ROLES:
+                    self.db.execute("INSERT INTO roles(name, title, job, provider, is_lead, review, created) "
+                                    "VALUES (?,?,?,?,?,?,?)", (title, title, job, provider, lead, review, time.time()))
             self.db.commit()
 
     def _all(self, sql, args=()):
@@ -80,15 +102,45 @@ class Store:
             self.db.commit()
             return cur.lastrowid
 
+    # Settings
+    def get(self, key, default=None):
+        row = self._one("SELECT value FROM settings WHERE key=?", (key,))
+        return json.loads(row["value"]) if row else default
+
+    def set(self, key, value):
+        self._run("INSERT INTO settings(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                  (key, json.dumps(value)))
+
+    # Sessions (signed-in browsers)
+    def add_session(self, sid, days=30):
+        now = time.time()
+        self._run("DELETE FROM sessions WHERE expires<?", (now,))
+        self._run("INSERT INTO sessions(id, created, expires) VALUES (?,?,?)", (sid, now, now + days * 86400))
+
+    def session_ok(self, sid):
+        return bool(sid) and bool(self._one("SELECT 1 FROM sessions WHERE id=? AND expires>?", (sid, time.time())))
+
+    def drop_session(self, sid=None):
+        if sid:
+            self._run("DELETE FROM sessions WHERE id=?", (sid,))
+        else:
+            self._run("DELETE FROM sessions")
+
     # Roles
     def roles(self):
-        return self._all("SELECT * FROM roles ORDER BY id")
+        return self._all("SELECT * FROM roles ORDER BY is_lead DESC, id")
 
     def role(self, role_id):
         return self._one("SELECT * FROM roles WHERE id=?", (role_id,))
 
+    def lead(self):
+        return self._one("SELECT * FROM roles WHERE is_lead=1 ORDER BY id LIMIT 1")
+
     def role_by_name(self, name):
-        return self._one("SELECT * FROM roles WHERE name=? COLLATE NOCASE", (name.strip(),))
+        """Finds a role by its agent name or its job title."""
+        name = str(name or "").strip()
+        return (self._one("SELECT * FROM roles WHERE name=? COLLATE NOCASE", (name,))
+                or self._one("SELECT * FROM roles WHERE title=? COLLATE NOCASE ORDER BY id LIMIT 1", (name,)))
 
     def save_role(self, data, role_id=None):
         vals = {k: data[k] for k in ROLE_FIELDS if k in data}
@@ -97,6 +149,7 @@ class Store:
                 sets = ", ".join(f"{k}=?" for k in vals)
                 self._run(f"UPDATE roles SET {sets} WHERE id=?", (*vals.values(), role_id))
             return role_id
+        vals.setdefault("title", vals.get("name", ""))
         cols = ", ".join(vals) + ", created"
         marks = ", ".join("?" for _ in vals) + ", ?"
         return self._run(f"INSERT INTO roles({cols}) VALUES ({marks})", (*vals.values(), time.time()))
@@ -116,28 +169,40 @@ class Store:
 
     # Tasks
     def tasks(self, limit=300):
-        return self._all("SELECT id, title, details, role_id, status, question, cost, tokens, parent_id, "
-                         "created, updated FROM tasks ORDER BY id DESC LIMIT ?", (limit,))
+        rows = self._all("SELECT id, title, details, role_id, status, question, cost, tokens, parent_id, kind, "
+                         "payload, branch, rounds, provider_used, created, updated FROM tasks ORDER BY id DESC LIMIT ?",
+                         (limit,))
+        for r in rows:
+            r["payload"] = json.loads(r["payload"] or "{}")
+        return rows
 
     def task(self, task_id):
-        return self._one("SELECT * FROM tasks WHERE id=?", (task_id,))
+        t = self._one("SELECT * FROM tasks WHERE id=?", (task_id,))
+        if t:
+            t["payload"] = json.loads(t["payload"] or "{}")
+        return t
 
-    def add_task(self, title, details="", role_id=None, parent_id=None):
+    def add_task(self, title, details="", role_id=None, parent_id=None, kind="work", payload=None,
+                 status="queued", question=""):
         now = time.time()
-        return self._run("INSERT INTO tasks(title, details, role_id, parent_id, created, updated) "
-                         "VALUES (?,?,?,?,?,?)", (title.strip(), details.strip(), role_id, parent_id, now, now))
+        return self._run("INSERT INTO tasks(title, details, role_id, parent_id, kind, payload, status, question, "
+                         "created, updated) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                         (title.strip(), details.strip(), role_id, parent_id, kind, json.dumps(payload or {}),
+                          status, question, now, now))
 
     def update_task(self, task_id, **fields):
-        vals = {k: v for k, v in fields.items() if k in TASK_FIELDS}
+        vals = {k: (json.dumps(v) if k == "payload" else v) for k, v in fields.items() if k in TASK_FIELDS}
         sets = ", ".join(f"{k}=?" for k in vals) + ", updated=?"
         self._run(f"UPDATE tasks SET {sets} WHERE id=?", (*vals.values(), time.time(), task_id))
 
     def next_queued(self, role_id):
-        return self._one("SELECT * FROM tasks WHERE role_id=? AND status='queued' ORDER BY id LIMIT 1", (role_id,))
+        return self.task((self._one("SELECT id FROM tasks WHERE role_id=? AND status='queued' ORDER BY id LIMIT 1",
+                                    (role_id,)) or {}).get("id", -1))
 
     def reset_running(self):
         """After a restart nothing is really running, so put those tasks back in the queue."""
-        self._run("UPDATE tasks SET status='queued' WHERE status='running'")
+        self._run("UPDATE tasks SET status='queued' WHERE status='running' AND kind IN ('work','review')")
+        self._run("UPDATE tasks SET status='needs_you' WHERE status='running' AND kind='hire'")
 
     # Log
     def log(self, task_id, kind, text):
@@ -146,6 +211,3 @@ class Store:
 
     def task_log(self, task_id):
         return self._all("SELECT ts, kind, text FROM log WHERE task_id=? ORDER BY id", (task_id,))
-
-    def recent_log(self, kind, limit=20):
-        return self._all("SELECT task_id, ts, text FROM log WHERE kind=? ORDER BY id DESC LIMIT ?", (kind, limit))

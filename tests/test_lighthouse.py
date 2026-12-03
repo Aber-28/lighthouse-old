@@ -23,6 +23,7 @@ class LighthouseTest(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp()
         self.app = App(self.home)
+        self.app.engine.retry_pause = 0
         self.app.engine.start()
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app))
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
@@ -33,10 +34,15 @@ class LighthouseTest(unittest.TestCase):
         self.httpd.shutdown()
         shutil.rmtree(self.home, ignore_errors=True)
 
-    def call(self, path, body=None, headers=None):
+    def call(self, path, body=None, headers=None, expect=None):
         h = {"Content-Type": "application/json", "X-Lighthouse": "1", **(headers or {})}
         req = urllib.request.Request(self.base + path, data=None if body is None else json.dumps(body).encode(),
                                      headers=h)
+        if expect:
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(req)
+            self.assertEqual(e.exception.code, expect)
+            return None
         with urllib.request.urlopen(req) as r:
             return json.loads(r.read())
 
@@ -51,6 +57,9 @@ class LighthouseTest(unittest.TestCase):
 
     def role(self, name):
         return next(r for r in self.call("/api/state")["roles"] if r["name"] == name)
+
+    def role_by_title(self, title):
+        return next((r for r in self.call("/api/state")["roles"] if r["title"] == title), None)
 
     def test_task_runs_and_learns_a_skill(self):
         rid = self.role("Researcher")["id"]
@@ -108,10 +117,68 @@ class LighthouseTest(unittest.TestCase):
 
     def test_role_validation(self):
         with self.assertRaises(urllib.error.HTTPError) as e:
-            self.call("/api/roles", {"name": "X", "provider": "gpt"})
+            self.call("/api/roles", {"title": "X", "provider": "gpt"})
         self.assertEqual(e.exception.code, 400)
-        rid = self.call("/api/roles", {"name": "Writer", "job": "Writes", "provider": "codex"})["id"]
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            self.call("/api/roles", {"name": "No title"})
+        self.assertEqual(e.exception.code, 400)
+        rid = self.call("/api/roles", {"title": "Writer", "job": "Writes", "provider": "codex"})["id"]
         self.assertEqual(self.role("Writer")["id"], rid)
+
+    def test_themed_names(self):
+        self.call("/api/settings", {"name_theme": "greek", "rename": True})
+        end = time.time() + 5
+        while time.time() < end and self.role_by_title("Researcher")["name"] == "Researcher":
+            time.sleep(0.1)
+        r = self.role_by_title("Researcher")
+        self.assertNotEqual(r["name"], "Researcher")
+        self.assertEqual(r["title"], "Researcher")
+        rid = self.call("/api/roles", {"title": "Tester", "job": "Tests things"})["id"]
+        self.assertNotEqual(next(x for x in self.call("/api/state")["roles"] if x["id"] == rid)["name"], "Tester")
+        names = [x["name"].lower() for x in self.call("/api/state")["roles"]]
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_lead_hire(self):
+        lead = self.role("Lead")
+        tid = self.call("/api/tasks", {"title": "hire-someone for the network", "role_id": lead["id"]})["id"]
+        self.wait(tid, "done")
+        hire = next(t for t in self.call("/api/state")["tasks"] if t["kind"] == "hire")
+        self.assertEqual(hire["status"], "needs_you")
+        self.call(f"/api/tasks/{hire['id']}/answer", {"approve": True})
+        self.wait(hire["id"], "done")
+        self.assertTrue(self.role_by_title("Network Engineer"))
+        self.assertTrue(any(t["title"].endswith("has joined") for t in self.call("/api/state")["tasks"]))
+
+    def test_switches_ai_on_usage_limit(self):
+        tid = self.call("/api/tasks", {"title": "limit-me please", "role_id": self.role("Researcher")["id"]})["id"]
+        t = self.wait(tid, "done")
+        self.assertTrue(any(l["kind"] == "switch" for l in t["log"]))
+        self.assertEqual(t["provider_used"], "codex")
+        self.assertTrue(self.call("/api/state")["providers"]["claude"]["limited_until"])
+
+    def test_review_and_merge(self):
+        dev = self.role("Developer")
+        tid = self.call("/api/tasks", {"title": "make-file and needs-fix", "role_id": dev["id"]})["id"]
+        t = self.wait(tid, "needs_you", secs=20)
+        self.assertTrue(t["payload"].get("merge"))
+        self.assertTrue(any(l["kind"] == "review" and "changes" in l["text"] for l in t["log"]))
+        self.call(f"/api/tasks/{tid}/answer", {"approve": True})
+        t = self.wait(tid, "done")
+        ws = self.app.engine.workspace(dev)
+        import subprocess
+        files = subprocess.run(["git", "ls-tree", "--name-only", "main"], cwd=ws, capture_output=True, text=True).stdout
+        self.assertIn("out-", files)
+
+    def test_accounts(self):
+        r = self.call("/api/setup/account", {"username": "malcolm", "password": "short"}, expect=400)
+        self.call("/api/setup/account", {"username": "malcolm", "password": "long enough pw"})
+        st = self.call("/api/state")["setup"]
+        self.assertEqual(st["account"], "malcolm")
+        from lighthouse.server import check_password
+        acc = self.app.store.get("account")
+        self.assertTrue(check_password(acc, "long enough pw"))
+        self.assertFalse(check_password(acc, "wrong password"))
+        void = r
 
     def test_signin_rules(self):
         from lighthouse.providers import _read_signin, clean_env

@@ -24,25 +24,38 @@ device signs in once with that access code and stays signed in. Run `lighthouse 
 - Run the same line again to update, or use `lighthouse update`.
 - For access from outside your home, put it behind a reverse proxy with HTTPS (for example Nginx Proxy Manager) or a VPN. Don't forward the port straight to the internet.
 
-Lighthouse runs agents only on your **Claude and ChatGPT sign-ins, never on API keys**. It removes API key variables from the agents' environment and refuses any run that tries to use one. If you haven't signed in yet:
+Lighthouse runs agents only on your **Claude and ChatGPT sign-ins, never on API keys**. It removes API key
+variables from the agents' environment and refuses any run that tries to use one. Click Claude Code or Codex
+in the top bar to install it (for your user only, no sudo) and sign in from any device.
 
-```bash
-npm install -g @anthropic-ai/claude-code && claude        # then /login with your Claude subscription
-npm install -g @openai/codex && codex login               # sign in with ChatGPT
-```
+To remove everything and start again: `curl -fsSL https://raw.githubusercontent.com/Aber-28/Lighthouse/main/uninstall.sh | bash`
 
-Then run the installer again so the service can find them.
+
+## First run
+
+Open Lighthouse and a short setup wizard walks you through it:
+
+1. **Account**: the username and password you'll use to sign in from other devices.
+2. **Your AI**: install Claude Code and/or Codex and sign in with your own subscription, all from the page.
+3. **Agent names**: pick a theme (Marvel, DC, Star Wars, The Lord of the Rings, Greek or Norse myths, famous
+   scientists, classic films, or your own). Every agent gets a name that fits its job.
+4. **Look**: six themes: Harbour, Night Watch, Comic, Terminal, Synthwave and Paper.
+5. **Team**: start with a Lead plus three helpers, or just the Lead, who hires people as your goals need them.
+
+Change any of it later under Settings (the gear icon).
 
 ## How it works
 
 | | |
 |---|---|
-| **Roles** | Name, job, AI (Claude Code or Codex), optional model, access level and monthly budget. Each role has its own workspace folder. |
-| **Task board** | Queued → Running → Needs you → Done. Each role works through its own queue, one task at a time, and roles work in parallel. |
-| **Skills** | Each role keeps playbooks in `~/.lighthouse/workspaces/<role>/skills/*.md`. Agents read them before a task and create or improve them afterwards. Edit or delete them freely. |
-| **Hand-offs** | An agent can pass work to a teammate, and the new task lands in that role's queue. |
+| **Goals and the Lead** | Give the Lead a goal. It makes a plan, hands parts to teammates, and proposes hires when nobody fits. You approve every hire. |
+| **Agents** | Each has a name, a job title, an AI (Claude Code or Codex), an access level and an optional budget. Each has its own workspace folder. |
+| **Plain English** | Agents report back in plain, simple English. Technical details stay folded away unless you open them. |
+| **Skills** | Agents keep playbooks in `~/.lighthouse/workspaces/role-<id>/skills/*.md`. They read them before a task and create or improve them afterwards. |
+| **Handover** | Agents keep a handover note per task. If Claude hits its usage limit or loses its sign-in, Codex picks up from the note (and the other way round). Short hiccups are retried automatically. |
+| **Review** | Agents marked "reviewed" work on their own git branch. A teammate checks the work and sends it back if needed (up to two rounds), then you choose whether to add it to the main version. |
 | **Approvals** | In **safe** mode an agent can read anything and edit files in its folder, but asks before running commands that change things. Approving lets its next turn run with full access. |
-| **Budgets** | Claude Code reports an estimated cost per run (what it would cost on the API; your subscription is what you actually pay). When a role reaches its monthly budget, new tasks wait for your OK. Codex reports tokens only. |
+| **Budgets** | Claude Code reports an estimated cost per run (what it would cost on the API; you pay your subscription). When an agent reaches its monthly budget, new tasks wait for your OK. |
 
 ## Commands
 
@@ -50,6 +63,7 @@ Then run the installer again so the service can find them.
 lighthouse status | restart | stop | logs | update | token | uninstall [--purge]
 lighthouse start [--lan] [--port N]     run in the foreground (the service uses this)
 lighthouse token                         link and access code for other devices
+lighthouse password                      set the username and password (if you forget it)
 ```
 
 Data lives in `~/.lighthouse` (a SQLite database and the role workspaces).

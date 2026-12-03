@@ -1,16 +1,20 @@
 """HTTP server: the web page plus a small JSON API. Local only unless started with --lan."""
 
+import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
+import threading
+import time
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import VERSION
 from .engine import Engine
+from .names import THEMES
 from .providers import CLI_NAMES, SIGN_IN_HELP, signin
 from .store import Store
 from .tools import Tools
@@ -38,14 +42,34 @@ def lan_ip():
         return "<this-computer>"
 
 
-SIGN_IN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+PAGE = """<!doctype html><html lang="en" data-theme="{theme}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Lighthouse</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/style.css"></head>
-<body><main class="signin"><img src="/favicon.svg" alt="" width="72" height="72"><h1>Lighthouse</h1>
-<form method="get" action="/" class="form"><label>Access code
-<input name="token" autocomplete="current-password" required autofocus></label>
-{error}<button class="primary">Open</button></form>
-<p class="small muted">On the Lighthouse computer, run <code>lighthouse token</code> to see the code.</p></main></body></html>"""
+<body><main class="signin"><img src="/favicon.svg" alt="" width="64" height="64"><h1>Lighthouse</h1>{body}</main></body></html>"""
+
+CODE_FORM = """<form method="get" action="/" class="form"><p>First time here? Enter the access code the installer showed you.</p>
+<label>Access code <input name="token" autocomplete="off" required autofocus></label>
+{error}<button class="primary">Continue</button></form>
+<p class="small muted">On the Lighthouse computer, run <code>lighthouse token</code> to see it again.</p>"""
+
+LOGIN_FORM = """<form method="post" action="/login" class="form">
+<label>Username <input name="username" autocomplete="username" required autofocus></label>
+<label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+{error}<button class="primary">Sign in</button></form>
+<p class="small muted">Forgot it? On the Lighthouse computer run <code>lighthouse password</code>.</p>"""
+
+
+def hash_password(password, salt=None):
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 240_000)
+    return {"salt": salt.hex(), "hash": digest.hex(), "iter": 240_000}
+
+
+def check_password(account, password):
+    if not account:
+        return False
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(account["salt"]), account["iter"])
+    return hmac.compare_digest(digest.hex(), account["hash"])
 
 
 def access_token(home):
@@ -66,6 +90,13 @@ class App:
         self.engine = Engine(self.store, home)
         self.tools = Tools()
 
+    def setup(self):
+        s = self.store
+        acc = s.get("account")
+        return {"done": bool(s.get("setup_done", False)), "account": acc["username"] if acc else "",
+                "name_theme": s.get("name_theme", "jobs"), "name_custom": s.get("name_custom", ""),
+                "theme": s.get("theme", "harbour"), "themes": THEMES, "lan": self.lan}
+
     def state(self):
         roles = self.store.roles()
         busy = {tid: rid for rid, tid in self.engine.busy.items()}
@@ -78,8 +109,10 @@ class App:
             skills += own
         skills.sort(key=lambda s: -s["mtime"])
         return {"version": VERSION, "roles": roles, "tasks": self.store.tasks(), "skills": skills[:30],
-                "providers": {k: {**provider_info(k), "job": self.tools.view(k)} for k in CLI_NAMES},
-                "running": list(busy)}
+                "providers": {k: {**provider_info(k), "job": self.tools.view(k),
+                                  "limited_until": self.engine.limited.get(k) if self.engine.limited_now(k) else None}
+                              for k in CLI_NAMES},
+                "running": list(busy), "setup": self.setup()}
 
 
 INSTALL_HELP = {
@@ -113,17 +146,33 @@ def make_handler(app):
             self.end_headers()
             self.wfile.write(data)
 
-        def _allowed(self):
-            """Local mode: only this computer's own addresses (stops DNS-rebinding tricks).
-            LAN mode: the access token, from a cookie or the ?token= link."""
-            host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
-            local_host = host in ("127.0.0.1", "localhost", "::1")
-            if not app.lan or self.client_address[0] in ("127.0.0.1", "::1"):
-                return local_host
+        def _cookie(self, name):
             jar = cookies.SimpleCookie(self.headers.get("Cookie") or "")
-            got = jar["lighthouse"].value if "lighthouse" in jar else ""
-            got = got or self.headers.get("X-Lighthouse-Token", "")
-            return hmac.compare_digest(got, app.token)
+            return jar[name].value if name in jar else ""
+
+        def _local(self):
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
+            return self.client_address[0] in ("127.0.0.1", "::1") and host in ("127.0.0.1", "localhost", "::1")
+
+        def _allowed(self):
+            """This computer itself: always (with its own address, which stops DNS-rebinding tricks).
+            Other devices: a signed-in session, or the access code before an account exists."""
+            if self._local():
+                return True
+            if not app.lan:
+                return False
+            if app.store.session_ok(self._cookie("lh_session")):
+                return True
+            return hmac.compare_digest(self._cookie("lighthouse"), app.token)
+
+        def _page(self, code, body):
+            html = PAGE.format(theme=app.store.get("theme", "harbour"), body=body)
+            return self._send(code, html.encode(), "text/html")
+
+        def _new_session(self):
+            sid = secrets.token_urlsafe(32)
+            app.store.add_session(sid)
+            return f"lh_session={sid}; HttpOnly; SameSite=Lax; Path=/; Max-Age={30 * 86400}"
 
         def _body(self):
             n = int(self.headers.get("Content-Length") or 0)
@@ -135,24 +184,24 @@ def make_handler(app):
             url = urlparse(self.path)
             q = parse_qs(url.query)
             if app.lan and q.get("token") and hmac.compare_digest(q["token"][0], app.token):
-                return self._send(302, b"", "text/plain", {
-                    "Location": "/", "Set-Cookie": f"lighthouse={app.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000"})
+                # The access code works until an account exists, and afterwards as a way back in.
+                return self._send(302, b"", "text/plain", {"Location": "/", "Set-Cookie": self._new_session()})
             if not self._allowed():
-                if url.path in ("/favicon.svg", "/style.css"):  # the sign-in page needs these
-                    name, ctype = STATIC[url.path]
-                    with open(os.path.join(WEB, name), "rb") as f:
-                        return self._send(200, f.read(), ctype)
+                if url.path in ("/favicon.svg", "/style.css") or url.path.startswith("/fonts/"):
+                    return self._static(url.path)
                 if url.path.startswith("/api/") or not app.lan:
                     return self._send(403, {"error": "Sign in first"} if app.lan else
                                       b"Lighthouse only accepts this computer's own address.", "application/json" if app.lan else "text/plain")
+                if app.store.get("account"):
+                    return self._page(200, LOGIN_FORM.format(error=""))
                 err = '<p class="error">That code is not right.</p>' if q.get("token") else ""
-                return self._send(401 if q.get("token") else 200, SIGN_IN_PAGE.format(error=err).encode(), "text/html")
-            if url.path in STATIC:
-                name, ctype = STATIC[url.path]
-                with open(os.path.join(WEB, name), "rb") as f:
-                    return self._send(200, f.read(), ctype)
+                return self._page(401 if q.get("token") else 200, CODE_FORM.format(error=err))
+            if url.path in STATIC or url.path.startswith("/fonts/"):
+                return self._static(url.path)
             if url.path == "/api/state":
-                return self._send(200, app.state())
+                st = app.state()
+                st["setup"]["local"] = self._local()
+                return self._send(200, st)
             m = re.fullmatch(r"/api/tasks/(\d+)", url.path)
             if m:
                 task = app.store.task(int(m.group(1)))
@@ -170,7 +219,36 @@ def make_handler(app):
                     return self._send(200, {"role": role["name"], "name": name, "content": f.read()})
             self._send(404, {"error": "Not found"})
 
+        def _static(self, path):
+            if path.startswith("/fonts/"):
+                name = os.path.basename(path)
+                full = os.path.join(WEB, "fonts", name)
+                if not re.fullmatch(r"[\w.-]+\.woff2", name) or not os.path.isfile(full):
+                    return self._send(404, b"", "text/plain")
+                with open(full, "rb") as f:
+                    return self._send(200, f.read(), "font/woff2", {"Cache-Control": "max-age=604800"})
+            name, ctype = STATIC[path]
+            with open(os.path.join(WEB, name), "rb") as f:
+                data = f.read()
+            if name == "index.html":  # paint the chosen theme straight away, without a flash
+                data = data.replace(b"__THEME__", app.store.get("theme", "harbour").encode())
+            return self._send(200, data, ctype)
+
+        def _login(self):
+            from urllib.parse import parse_qs as pq
+            n = int(self.headers.get("Content-Length") or 0)
+            form = pq(self.rfile.read(min(n, 10000)).decode(errors="replace"))
+            user = (form.get("username") or [""])[0].strip()
+            pw = (form.get("password") or [""])[0]
+            acc = app.store.get("account")
+            if acc and hmac.compare_digest(user.lower(), acc["username"].lower()) and check_password(acc, pw):
+                return self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": self._new_session()})
+            time.sleep(1.5)  # slows down guessing
+            return self._page(401, LOGIN_FORM.format(error='<p class="error">Wrong username or password.</p>'))
+
         def do_POST(self):
+            if urlparse(self.path).path == "/login" and app.lan:
+                return self._login()
             # A custom header cannot be sent cross-site without permission, so other websites can't post here.
             if not self._allowed() or self.headers.get("X-Lighthouse") != "1":
                 return self._send(403, {"error": "Not allowed"})
@@ -181,14 +259,57 @@ def make_handler(app):
             path = urlparse(self.path).path
             s, e = app.store, app.engine
 
+            if path == "/api/setup/account":
+                acc = s.get("account")
+                user = str(body.get("username", "")).strip()
+                pw = str(body.get("password", ""))
+                if acc and not (self._local() or s.session_ok(self._cookie("lh_session"))):
+                    return self._send(403, {"error": "Sign in first."})
+                if not re.fullmatch(r"[\w.@-]{3,40}", user):
+                    return self._send(400, {"error": "Use 3 to 40 letters, numbers, dots or dashes for the username."})
+                if len(pw) < 8:
+                    return self._send(400, {"error": "Use at least 8 characters for the password."})
+                s.set("account", {"username": user, **hash_password(pw)})
+                s.drop_session()  # sign out everywhere else
+                extra = {} if self._local() else {"Set-Cookie": self._new_session()}
+                return self._send(200, {"ok": True}, extra=extra)
+            if path == "/api/logout":
+                s.drop_session(self._cookie("lh_session"))
+                return self._send(200, {"ok": True}, extra={"Set-Cookie": "lh_session=; Path=/; Max-Age=0"})
+            if path == "/api/settings":
+                ids = {t["id"] for t in THEMES}
+                if body.get("name_theme") in ids:
+                    changed = body["name_theme"] != s.get("name_theme", "jobs") or \
+                        str(body.get("name_custom", "")) != s.get("name_custom", "")
+                    s.set("name_theme", body["name_theme"])
+                    s.set("name_custom", str(body.get("name_custom", ""))[:80])
+                    if changed and body.get("rename"):
+                        threading.Thread(target=e.rename_all, daemon=True).start()
+                if re.fullmatch(r"[a-z]{3,20}", str(body.get("theme", ""))):
+                    s.set("theme", body["theme"])
+                if "done" in body:
+                    s.set("setup_done", bool(body["done"]))
+                return self._send(200, {"ok": True})
+            if path == "/api/setup/team":
+                if body.get("mode") == "lead":
+                    for r in s.roles():
+                        if not r["is_lead"] and not any(t["role_id"] == r["id"] for t in s.tasks()):
+                            s.delete_role(r["id"])
+                return self._send(200, {"ok": True})
+            if path == "/api/suggest-name":
+                title = str(body.get("title", "")).strip()[:40] or "Assistant"
+                return self._send(200, {"name": e.name_for(title, str(body.get("job", ""))[:300],
+                                                           exclude_id=body.get("id"))})
             if path == "/api/roles":
                 err = check_role(body)
                 if err:
                     return self._send(400, {"error": err})
-                other = s.role_by_name(body["name"])
                 rid = body.get("id")
-                if other and other["id"] != rid:
-                    return self._send(400, {"error": "A role with that name exists."})
+                if not body.get("name"):
+                    body["name"] = e.name_for(body["title"], body["job"], exclude_id=rid)
+                other = s.role_by_name(body["name"])
+                if other and other["id"] != rid and other["name"].lower() == body["name"].lower():
+                    return self._send(400, {"error": "Another agent already has that name."})
                 return self._send(200, {"id": s.save_role(body, rid)})
             m = re.fullmatch(r"/api/roles/(\d+)/delete", path)
             if m:
@@ -228,9 +349,12 @@ def make_handler(app):
 
 
 def check_role(b):
-    if not str(b.get("name", "")).strip() or len(b["name"]) > 40:
-        return "Give the role a name (up to 40 characters)."
-    b["name"] = b["name"].strip()
+    b["title"] = str(b.get("title", "")).strip()[:40]
+    b["name"] = str(b.get("name", "")).strip()[:40]
+    if not b["title"]:
+        return "Give the role a job title, like Researcher."
+    b["review"] = 1 if b.get("review") else 0
+    b.pop("is_lead", None)
     if b.get("provider", "claude") not in CLI_NAMES:
         return "The AI must be claude or codex."
     if b.get("access", "safe") not in ("safe", "full"):
@@ -255,7 +379,7 @@ def serve(port=7788, lan=False):
     httpd.daemon_threads = True
     print(f"Lighthouse {VERSION} is running: http://127.0.0.1:{port}", flush=True)
     if lan:
-        print(f"From other devices: http://{lan_ip()}:{port}  (access code: run `lighthouse token`)", flush=True)
+        print(f"From other devices: http://{lan_ip()}:{port}", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
