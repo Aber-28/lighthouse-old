@@ -285,3 +285,9 @@ table.models select { width: 100%; min-height: 30px; padding: 3px 6px; border: v
 #paused p { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .settings-foot { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
 #unsaved { color: var(--warn); font-weight: 600; }
+.avatar { width: 30px; height: 30px; border-radius: 50%; object-fit: cover; flex: none; background: var(--sunk); border: 1px solid var(--line); }
+.avatar.big { width: 64px; height: 64px; }
+.avatar.tiny { width: 16px; height: 16px; border: 0; }
+.tag.with-pic { display: inline-flex; align-items: center; gap: 4px; padding-left: 2px; }
+.agent-head { display: flex; gap: 12px; align-items: center; margin-bottom: 6px; }
+.agent-head .dialog-title { margin: 0 0 4px; }

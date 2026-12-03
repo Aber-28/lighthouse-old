@@ -105,6 +105,7 @@ function draw() {
 
 const roleById = (id) => state.roles.find((r) => r.id === id);
 const roleName = (id) => (roleById(id) || {}).name || 'Nobody';
+const avatarImg = (r, cls = '') => r ? `<img class="avatar ${cls}" src="/avatars/${r.id}?v=${r.avatar_v || 0}" alt="" loading="lazy">` : '';
 
 // Turns an agent's reply into plain text: anything technical (code blocks) goes behind "Technical details".
 function plain(text) {
@@ -206,7 +207,7 @@ function render() {
     const status = r.working_on ? `Working on #${r.working_on}` : 'Idle';
     const named = r.name.toLowerCase() !== r.title.toLowerCase();
     return `<button class="card role" data-role="${r.id}" title="Click to rename or change ${esc(r.name)}">
-      <div class="row between"><span class="role-name">${esc(r.name)} ${r.is_lead ? '<span class="lead-badge">LEAD</span>' : ''}</span><span class="muted small">${status}</span></div>
+      <div class="row between"><span class="row gap8">${avatarImg(r)}<span class="role-name">${esc(r.name)} ${r.is_lead ? '<span class="lead-badge">LEAD</span>' : ''}</span></span><span class="muted small">${status}</span></div>
       ${named ? `<div class="role-title">${esc(r.title)}</div>` : ''}
       <div class="muted small">${esc(r.job)}</div>
       ${r.budget > 0 ? `<div class="bar"><div style="width:${pct}%" class="${pct >= 100 ? 'over' : ''}"></div></div>
@@ -223,7 +224,7 @@ function render() {
       ${tasks.map((t) => `<button class="card task ${t.status}" data-task="${t.id}">
         <div class="task-title">${esc(t.title)}</div>
         <div class="row wrap gap6">
-          <span class="tag">${esc(roleName(t.role_id))}</span>
+          <span class="tag with-pic">${avatarImg(roleById(t.role_id), 'tiny')}${esc(roleName(t.role_id))}</span>
           ${KIND[t.kind] ? `<span class="tag kind">${KIND[t.kind]}</span>` : ''}
           ${projectOf(t) ? `<span class="tag kind" title="Part of this project">${esc(projectOf(t).title.slice(0, 24))}</span>` : ''}
           ${t.status === 'review' ? '<span class="tag kind">In review</span>' : ''}
@@ -674,6 +675,8 @@ function openRoleForm(role) {
   $('#role-delete').hidden = !role || !!role.is_lead;
   $('#role-head').textContent = role ? `${role.name}${role.name !== role.title ? ' · ' + role.title : ''}` : 'New agent';
   editing = role ? role.id : null;
+  $('#role-pic').hidden = !role; $('#pic-tools').hidden = !role;
+  if (role) drawPicture(role);
   showTab('settings');
   $('#role-tabs').querySelectorAll('[data-tab=profile],[data-tab=skills]').forEach((t) => { t.hidden = !role; });
   $('#role-dialog').showModal();
@@ -759,6 +762,29 @@ $('#name-options').addEventListener('click', (ev) => {
     $('#role-form').elements.name.value = el.dataset.pickName;
     $('#name-options').querySelectorAll('[data-pick-name]').forEach((x) => x.setAttribute('aria-pressed', x === el));
   } else if ('moreNames' in el.dataset) suggestNames(true);
+});
+
+// Agent picture: found online from the character's name, uploaded by you, or initials.
+function drawPicture(r) {
+  $('#role-pic').src = `/avatars/${r.id}?v=${r.avatar_v || 0}`;
+  $('#pic-source').textContent = r.avatar === 'upload' ? 'Your picture.' : r.avatar ? `Picture: ${r.avatar} (Wikipedia).` : 'No picture found, showing initials.';
+}
+async function pictureAction(action, data) {
+  await api(`/api/roles/${editing}/picture`, { action, data });
+  $('#pic-source').textContent = action === 'find' ? 'Looking online…' : 'Saved.';
+  setTimeout(async () => { lastJson = ''; await refresh(); const r = roleById(editing); if (r) drawPicture(r); }, action === 'find' ? 4000 : 300);
+}
+$('#pic-tools').addEventListener('click', (ev) => {
+  const b = ev.target.closest('[data-pic]'); if (!b) return;
+  if (b.dataset.pic === 'upload') return $('#pic-file').click();
+  pictureAction(b.dataset.pic).catch((e) => alert(e.message));
+});
+$('#pic-file').addEventListener('change', (ev) => {
+  const file = ev.target.files[0]; if (!file) return;
+  if (file.size > 1500000) return alert('That picture is too big (1.5 MB at most).');
+  const reader = new FileReader();
+  reader.onload = () => pictureAction('upload', reader.result).catch((e) => alert(e.message));
+  reader.readAsDataURL(file); ev.target.value = '';
 });
 
 // Agent window: Settings / Profile / Skills tabs

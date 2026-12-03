@@ -62,7 +62,19 @@
 </dialog>
 
 <dialog id="role-dialog" class="wide">
-  <h3 id="role-head" class="dialog-title">Agent</h3>
+  <div class="agent-head">
+    <img id="role-pic" class="avatar big" alt="" hidden>
+    <div>
+      <h3 id="role-head" class="dialog-title">Agent</h3>
+      <div id="pic-tools" class="row wrap gap6 small" hidden>
+        <span id="pic-source" class="muted"></span>
+        <button type="button" class="pill" data-pic="find">Find picture online</button>
+        <button type="button" class="pill" data-pic="upload">Upload picture</button>
+        <button type="button" class="pill" data-pic="initials">Use initials</button>
+        <input type="file" id="pic-file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+      </div>
+    </div>
+  </div>
   <div class="tabs" role="tablist" id="role-tabs">
     <button type="button" role="tab" data-tab="settings" aria-selected="true">Settings</button>
     <button type="button" role="tab" data-tab="profile" aria-selected="false">Profile</button>

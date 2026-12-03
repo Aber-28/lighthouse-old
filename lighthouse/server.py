@@ -179,7 +179,7 @@ def make_handler(app):
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Frame-Options", "DENY")
-            self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'")
+            self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:")
             for k, v in (extra or {}).items():
                 self.send_header(k, v)
             self.end_headers()
@@ -215,7 +215,7 @@ def make_handler(app):
 
         def _body(self):
             n = int(self.headers.get("Content-Length") or 0)
-            if n > 1_000_000:
+            if n > 2_500_000:
                 raise ValueError("Too large")
             return json.loads(self.rfile.read(n) or b"{}")
 
@@ -248,6 +248,19 @@ def make_handler(app):
                     return self._send(404, {"error": "No such task"})
                 task["log"] = app.store.task_log(task["id"])
                 return self._send(200, task)
+            m = re.fullmatch(r"/avatars/(\d+)", url.path)
+            if m:
+                from . import avatars
+                role = app.store.role(int(m.group(1)))
+                if not role:
+                    return self._send(404, b"", "text/plain")
+                path = avatars.find_file(app.home, role["id"])
+                if path:
+                    ext = path.rsplit(".", 1)[1]
+                    ctype = {"jpg": "image/jpeg", "svg": "image/svg+xml"}.get(ext, f"image/{ext}")
+                    with open(path, "rb") as f:
+                        return self._send(200, f.read(), ctype, {"Cache-Control": "max-age=86400"})
+                return self._send(200, avatars.initials_svg(role["name"]), "image/svg+xml")
             m = re.fullmatch(r"/api/roles/(\d+)", url.path)
             if m:
                 role = app.store.role(int(m.group(1)))
@@ -417,6 +430,8 @@ def make_handler(app):
                     s.save_role({"profile": before["profile"].replace(before["name"], body["name"])}, rid)
                 if not s.role(new_id)["profile"].strip():
                     e.profile_later(new_id)
+                if not before or before["name"] != body["name"]:
+                    e.find_picture(new_id)
                 return self._send(200, {"id": new_id})
             m = re.fullmatch(r"/api/roles/(\d+)/models", path)
             if m and s.role(int(m.group(1))):
@@ -427,6 +442,30 @@ def make_handler(app):
                     if k in body:
                         vals[k] = re.sub(r"[^\w.:\-\[\]]", "", str(body[k]))[:60]
                 s.save_role(vals, int(m.group(1)))
+                return self._send(200, {"ok": True})
+            m = re.fullmatch(r"/api/roles/(\d+)/picture", path)
+            if m and s.role(int(m.group(1))):
+                import base64
+                from . import avatars
+                rid = int(m.group(1))
+                action = body.get("action")
+                if action == "find":
+                    s.save_role({"avatar": ""}, rid)
+                    e.find_picture(rid)
+                elif action == "initials":
+                    avatars.clear(app.home, rid)
+                    s.save_role({"avatar": "", "avatar_v": time.time()}, rid)
+                elif action == "upload":
+                    m2 = re.fullmatch(r"data:(image/(?:png|jpeg|webp|gif));base64,(.+)", str(body.get("data", "")), re.S)
+                    if not m2:
+                        return self._send(400, {"error": "Use a PNG, JPG, WebP or GIF picture."})
+                    data = base64.b64decode(m2.group(2))
+                    if len(data) > avatars.MAX_BYTES:
+                        return self._send(400, {"error": "That picture is too big (1.5 MB at most)."})
+                    avatars.save(app.home, rid, data, avatars.EXTS[m2.group(1)])
+                    s.save_role({"avatar": "upload", "avatar_v": time.time()}, rid)
+                else:
+                    return self._send(400, {"error": "Unknown action"})
                 return self._send(200, {"ok": True})
             m = re.fullmatch(r"/api/roles/(\d+)/(profile|skill|skill-delete)", path)
             if m:

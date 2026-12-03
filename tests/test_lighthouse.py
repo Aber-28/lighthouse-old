@@ -353,6 +353,48 @@ class LighthouseTest(unittest.TestCase):
         self.assertTrue(os.path.exists(backup_db(self.app.store)))
         e.paused = ""
 
+    def test_pictures(self):
+        from lighthouse import avatars
+        r = self.role("Ops")
+        req = urllib.request.Request(self.base + f"/avatars/{r['id']}")
+        with urllib.request.urlopen(req) as resp:
+            self.assertEqual(resp.headers["Content-Type"].split(";")[0], "image/svg+xml")
+            self.assertIn(b"<svg", resp.read())
+        png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        self.call(f"/api/roles/{r['id']}/picture", {"action": "upload", "data": png})
+        self.assertEqual(self.role("Ops")["avatar"], "upload")
+        with urllib.request.urlopen(self.base + f"/avatars/{r['id']}") as resp:
+            self.assertEqual(resp.headers["Content-Type"].split(";")[0], "image/png")
+        self.call(f"/api/roles/{r['id']}/picture", {"action": "initials"})
+        self.assertIsNone(avatars.find_file(self.home, r["id"]))
+        self.call(f"/api/roles/{r['id']}/picture", {"action": "upload", "data": "data:text/html;base64,PGI+"}, expect=400)
+        self.assertIn(b"SU", avatars.initials_svg("Spider Man").replace(b"SM", b"SU"))
+
+    def test_picture_lookup_rules(self):
+        import json as j
+        from lighthouse import avatars
+        calls = []
+
+        def fake_get(url, timeout=15):
+            calls.append(url)
+            if "wikidata" in url:
+                qid = url.rsplit("/", 1)[1].split(".")[0]
+                human = {"entities": {qid: {"claims": {"P31": [{"mainsnak": {"datavalue": {"value": {"id": "Q5" if qid == "Q1" else "Q15632617"}}}}]}}}}
+                return j.dumps(human).encode(), "application/json"
+            if "upload.wikimedia" in url:
+                return b"\xff\xd8jpeg", "image/jpeg"
+            person = "Hamilton" in url
+            page = {"title": "Lewis Hamilton" if person else "Superman", "pageprops": {"wikibase_item": "Q1" if person else "Q79015"},
+                    "thumbnail": {"source": "https://upload.wikimedia.org/x.jpg"}}
+            return j.dumps({"query": {"pages": [page]}}).encode(), "application/json"
+        old = avatars._get
+        avatars._get = fake_get
+        try:
+            self.assertEqual(avatars.look_up("Superman", ["DC Comics"])[1:], ("jpg", "Superman"))
+            self.assertIsNone(avatars.look_up("Lewis Hamilton", ["F1 drivers"]))   # real people get initials
+        finally:
+            avatars._get = old
+
     def test_parse_blocks(self):
         text = 'Hi\n```lighthouse-task\n{"role":"Ops","title":"t"}\n```\n```lighthouse-status\n{"state":"done"}\n```'
         clean, handoffs, status = parse_blocks(text)

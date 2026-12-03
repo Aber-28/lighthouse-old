@@ -58,6 +58,8 @@ MIGRATIONS = [
     ("roles", "profile", "TEXT NOT NULL DEFAULT ''"),       # written by the AI: who this agent is
     ("roles", "extra", "TEXT NOT NULL DEFAULT ''"),         # your own additions, always followed
     ("roles", "backup_model", "TEXT NOT NULL DEFAULT ''"),  # model on the other AI, used when it takes over
+    ("roles", "avatar", "TEXT NOT NULL DEFAULT ''"),        # where the picture came from: a page title, "upload", or ""
+    ("roles", "avatar_v", "REAL NOT NULL DEFAULT 0"),        # changes when the picture changes (so browsers reload it)
 ]
 
 DEFAULT_ROLES = [
@@ -71,7 +73,7 @@ DEFAULT_ROLES = [
 TASK_FIELDS = ("title", "details", "role_id", "status", "question", "answer", "output", "session", "cost",
                "tokens", "allow_over", "parent_id", "kind", "payload", "branch", "rounds", "provider_used")
 ROLE_FIELDS = ("name", "title", "job", "provider", "model", "backup_model", "access", "budget", "is_lead", "review",
-               "profile", "extra")
+               "profile", "extra", "avatar", "avatar_v")
 
 
 class Store:

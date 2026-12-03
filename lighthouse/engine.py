@@ -222,6 +222,7 @@ class Engine:
             if name and name != r["name"]:
                 self.store.save_role({"name": name}, r["id"])
                 self.write_profile(r["id"])
+                self.find_picture(r["id"])
         self.fill_profiles()
 
     def write_profile(self, role_id):
@@ -235,6 +236,31 @@ class Engine:
         for r in self.store.roles():
             if not r["profile"].strip():
                 self.write_profile(r["id"])
+
+    # Pictures
+    def find_picture(self, role_id):
+        """Looks the agent's character up online and keeps its picture (in the background)."""
+        from . import avatars
+
+        def go():
+            r = self.store.role(role_id)
+            if not r or r["avatar"] == "upload":
+                return
+            themes, custom = self.name_choice()
+            labels = [t["label"] for t in names.THEMES if t["id"] in themes and t["id"] != "jobs"] + custom
+            found = None
+            if r["name"].lower() != r["title"].lower() and labels and os.environ.get("LIGHTHOUSE_MOCK") != "1":
+                try:
+                    found = avatars.look_up(r["name"], labels)
+                except Exception as e:   # offline, blocked, or an odd answer: keep the initials
+                    print(f"Picture lookup for {r['name']} failed: {e}", flush=True)
+            if found:
+                avatars.save(self.home, role_id, found[0], found[1])
+                self.store.save_role({"avatar": found[2][:120], "avatar_v": time.time()}, role_id)
+            else:
+                avatars.clear(self.home, role_id)
+                self.store.save_role({"avatar": "", "avatar_v": time.time()}, role_id)
+        threading.Thread(target=go, daemon=True).start()
 
     def profile_later(self, role_id):
         threading.Thread(target=self.write_profile, args=(role_id,), daemon=True).start()
@@ -263,6 +289,9 @@ class Engine:
     def start(self):
         self.store.reset_running()
         self.protect_baseline()
+        for r in self.store.roles():   # agents from before pictures existed get one now
+            if not r["avatar_v"]:
+                self.find_picture(r["id"])
         self.running = True
         threading.Thread(target=self._loop, daemon=True).start()
 
@@ -585,6 +614,7 @@ class Engine:
                                     "model": "auto", "backup_model": "auto", "access": "inherit",
                                     "review": 1 if re.search(r"develop|engineer|code|program|script", p["title"] + p["job"], re.I) else 0})
         self.write_profile(rid)
+        self.find_picture(rid)
         self.store.update_task(task["id"], status="done", question="", output=f"Hired {name} as {p['title']}.")
         self.store.log(task["id"], "done", f"Hired {name} as {p['title']}")
         lead = self.store.role(p.get("from_role")) or self.store.lead()
