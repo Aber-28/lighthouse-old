@@ -980,7 +980,11 @@ function settingsSection(tab) {
   if (tab === 'ai') return `<h4>AI and sign-in</h4><p class="small muted">Agents only ever use your own sign-in, never API keys.</p>
     ${Object.entries(state.providers).map(([k, p]) => `<div class="tool-row"><div><b>${esc(p.name)}</b><br><span class="small ${p.ok ? 'success' : 'muted'}">${p.ok ? '✓ signed in' : esc(p.text)}</span>
       ${p.usage ? `<br><span class="small muted">${p.usage.session ? `Session ${Math.round(p.usage.session.pct)}% used` : ''}${p.usage.week ? ` · Week ${Math.round(p.usage.week.pct)}% used` : ''}</span>` : ''}</div>
-      <button class="${p.ok ? 'ghost' : 'primary'}" data-tool="${k}">${p.ok ? 'Manage' : p.text === 'not installed' ? 'Install' : 'Sign in'}</button></div>`).join('')}`;
+      <div class="row gap6">${p.ok ? `<button class="ghost" data-selftest="${k}" ${p.selftest?.running ? 'disabled' : ''}>${p.selftest?.running ? 'Testing…' : 'Test running commands'}</button>` : ''}
+      <button class="${p.ok ? 'ghost' : 'primary'}" data-tool="${k}">${p.ok ? 'Manage' : p.text === 'not installed' ? 'Install' : 'Sign in'}</button></div></div>
+      ${p.selftest?.results?.length ? `<div class="selftest">${p.selftest.results.map((r) => `<div class="small"><b class="${r.ok ? 'success' : 'error'}">${r.ok ? '✓' : '✗'} ${r.access === 'readonly' ? 'Look-only (Supervised, planning)' : 'Full access (Cautious, Autonomous)'}: ${r.ok ? 'it ran a command' : 'it could not run a command'}</b>
+        ${r.ok ? '' : `<details open><summary class="muted">What happened</summary><pre>${esc([r.error, ...(r.events || []), r.reply ? 'Reply: ' + r.reply : ''].filter(Boolean).join('\n'))}</pre></details>`}</div>`).join('')}</div>` : ''}`).join('')}
+    <p class="small muted">The test asks each AI to run one tiny command, the same way agents do, and shows exactly what went wrong if it can't. It uses a sliver of your quota.</p>`;
   if (tab === 'account') return `<h4>Account</h4><p class="small">${s.account ? 'Signed in as <b>' + esc(s.account) + '</b>' : 'No account yet.'}</p>
     <div class="form"><div class="row"><label>${s.account ? 'New password' : 'Username'} <input id="s-a" ${s.account ? 'type="password" autocomplete="new-password"' : 'autocomplete="username"'}></label>
       ${s.account ? '' : '<label>Password <input id="s-b" type="password" autocomplete="new-password"></label>'}
@@ -1296,6 +1300,7 @@ document.addEventListener('click', async (ev) => {
       await api(`/api/tasks/${d.answer}/answer`, { choice: d.pchoice, approve: !['deny', 'cancel'].includes(d.pchoice), note });
       lastJson = ''; await refresh();
     }
+    else if (d.selftest) { el.disabled = true; el.textContent = 'Testing…'; await api(`/api/selftest/${d.selftest}`, {}); lastJson = ''; refresh(); }
     else if (d.reply) {
       const box = document.querySelector(`[data-note="${d.reply}"]`), note = box?.value.trim() || '';
       if (!note) { box.focus(); box.placeholder = 'Type your answer first'; return; }

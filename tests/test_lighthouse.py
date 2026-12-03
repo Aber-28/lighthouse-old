@@ -102,6 +102,11 @@ class LighthouseTest(unittest.TestCase):
         t = self.wait(tid, "done")
         self.assertTrue(any(l["text"] == "Answer: pve1 at 192.168.1.5" for l in t["log"]))
 
+    def test_self_test_runs_a_command(self):
+        from lighthouse import providers
+        r = providers.self_test("claude", "full")
+        self.assertTrue(r["ok"], r)
+
     def test_route_keeps_the_same_task(self):
         tid = self.call("/api/tasks", {"title": "route-me: disk space", "role_id": self.role("Researcher")["id"]})["id"]
         t = self.wait(tid, "done", secs=10)

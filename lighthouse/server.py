@@ -101,6 +101,7 @@ class App:
         providers.USAGE.update(self.store.get("usage", {}))   # last known figures, until the next run updates them
         self.saved_usage = json.dumps(providers.USAGE, sort_keys=True)
         self.checking_usage = set()
+        self.selftest = {}
 
     def setup(self):
         s = self.store
@@ -117,6 +118,22 @@ class App:
                 "briefing": self.engine.latest_briefing(), "meeting_busy": getattr(self.engine, "_meeting_busy", False),
                 "meeting_error": s.get("meeting_error", ""),
                 "vault_locked": self.vault.locked, "vault_expiring": self.vault.expiring()}
+
+    def run_self_test(self, cli):
+        """Settings › AI: checks the AI can really run commands here, look-only and with full access."""
+        if self.selftest.get(cli, {}).get("running") or not signin(cli)["ok"]:
+            return
+        self.selftest[cli] = {"running": True, "results": [], "at": time.time()}
+
+        def go():
+            try:
+                for access in ("full", "readonly"):
+                    self.selftest[cli]["results"].append(providers.self_test(cli, access))
+            except Exception as e:
+                self.selftest[cli]["results"].append({"access": "?", "ok": False, "error": str(e), "events": []})
+            finally:
+                self.selftest[cli]["running"] = False
+        threading.Thread(target=go, daemon=True).start()
 
     def check_usage(self, cli):
         """Runs a tiny request so the AI reports its current limits (uses a sliver of the quota)."""
@@ -155,7 +172,7 @@ class App:
         skills.sort(key=lambda s: -s["mtime"])
         return {"version": VERSION, "roles": roles, "tasks": self.store.tasks(), "skills": skills[:30],
                 "providers": {k: {**provider_info(k), "job": self.tools.view(k), "usage": providers.USAGE.get(k),
-                                  "checking_usage": k in self.checking_usage,
+                                  "checking_usage": k in self.checking_usage, "selftest": self.selftest.get(k),
                                   "limited_until": self.engine.limited.get(k) if self.engine.limited_now(k) else None}
                               for k in CLI_NAMES},
                 "running": list(busy), "setup": self.setup(), "update": self.updater.info,
@@ -381,6 +398,10 @@ def make_handler(app):
                 s.set("account", {"username": user, **hash_password(pw)})
                 s.drop_session()  # sign out everywhere else
                 return self._send(200, {"ok": True}, extra={"Set-Cookie": self._new_session()})
+            m = re.fullmatch(r"/api/selftest/(claude|codex)", path)
+            if m:
+                app.run_self_test(m.group(1))
+                return self._send(200, {"ok": True})
             m = re.fullmatch(r"/api/usage/(claude|codex)", path)
             if m:
                 app.check_usage(m.group(1))

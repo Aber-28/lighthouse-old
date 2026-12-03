@@ -390,8 +390,14 @@ def run_codex(prompt, cwd, model="", access="safe", session="", on_event=None, p
         elif kind in ("error", "turn.failed"):
             msg = ev.get("message") or (ev.get("error") or {}).get("message") or "unknown error"
             on_event and on_event("error", msg)
+        elif kind == "item.completed" and item.get("type") not in ("reasoning", "agent_message", "file_change",
+                                                                    "command_execution", "todo_list"):
+            on_event and on_event("tool", f"{item.get('type')}: {json.dumps(item)[:400]}")
 
     code, stderr = _stream(args, prompt, cwd, on_line, procs if procs is not None else {}, key, env)
+    if stderr.strip():   # Codex prints sandbox and setup problems here
+        lines = [l for l in stderr.strip().splitlines() if l.strip()][-4:]
+        on_event and on_event("note", "Codex said: " + " / ".join(lines)[:600])
     codex_usage_from_log()
     _check_exit(code, stderr, "Codex", out["text"])
     return out
@@ -467,6 +473,9 @@ def run_mock(prompt, cwd, model="", access="safe", session="", on_event=None, pr
     if "you are helping plan a project" in lower:
         return {"text": 'My part:\n1. Check the router.\n```lighthouse-status\n{"state": "done"}\n```', "session": "s",
                 "cost": 0.01, "tokens": 5}
+    if "echo lighthouse-ok" in lower:
+        on_event and on_event("tool", "run echo lighthouse-ok-42")
+        return {"text": "lighthouse-ok-42", "session": "", "cost": 0, "tokens": 1}
     if "route-me" in lower and "passed this task" not in lower and "from lead" not in lower:
         return {"text": 'Ops should do this.\n```lighthouse-route\n{"role": "Ops", "details": "Check it on the box."}\n```',
                 "session": "s", "cost": 0.01, "tokens": 5}
@@ -493,6 +502,37 @@ def run_mock(prompt, cwd, model="", access="safe", session="", on_event=None, pr
 
 
 RUNNERS = {"claude": run_claude, "codex": run_codex}
+
+
+def self_test(cli, access, env=None):
+    """Can this AI actually run a command here? Asks it to run one tiny command and reports exactly what happened.
+    Uses a sliver of your quota."""
+    import tempfile
+    events = []
+    result = {"access": access, "ok": False, "events": events, "error": ""}
+    with tempfile.TemporaryDirectory() as tmp:
+        if cli == "codex" and access == "readonly" and find("codex"):
+            # Codex's own sandbox, which look-only runs depend on (this part uses no quota)
+            try:
+                p = subprocess.run([find("codex"), "sandbox", "--", "sh", "-c", "echo sandbox-ok"], cwd=tmp,
+                                   capture_output=True, text=True, timeout=60, env=clean_env())
+                out = (p.stdout + p.stderr).strip()
+                events.append(("sandbox", f"Codex sandbox check: {'works' if 'sandbox-ok' in p.stdout else 'FAILED'}"
+                               + ("" if "sandbox-ok" in p.stdout else f" (exit {p.returncode}): {out[-500:]}")))
+            except Exception as e:
+                events.append(("sandbox", f"Codex sandbox check couldn't run: {e}"))
+        try:
+            out = runner(cli)("Run exactly this shell command, nothing else: echo lighthouse-ok-$((6*7))\n"
+                              "Then reply with only what it printed.", tmp, model="haiku" if cli == "claude" else "low",
+                              access=access, on_event=lambda k, t: events.append((k, t)), env=env)
+            text = out["text"]
+        except ProviderError as e:
+            text, result["error"] = "", str(e)
+        ran = any("lighthouse-ok-42" in t for _, t in events) or "lighthouse-ok-42" in text
+        result["ok"] = ran
+        result["reply"] = text[:500]
+    result["events"] = [f"{k}: {t}" for k, t in events][-15:]
+    return result
 
 
 LIMIT_RE = re.compile(r"usage limit|rate limit|limit reached|hit your limit|\b429\b|quota|too many requests", re.I)
