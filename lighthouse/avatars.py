@@ -102,3 +102,19 @@ def initials_svg(name):
     return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="32" '
             f'fill="hsl({hue},45%,42%)"/><text x="32" y="41" font-family="system-ui,sans-serif" font-size="24" '
             f'font-weight="700" fill="#fff" text-anchor="middle">{letters}</text></svg>').encode()
+
+
+def from_link(url):
+    """Downloads a picture from a link you give. Returns (bytes, extension) or raises ValueError."""
+    if not re.match(r"^https?://", url or "", re.I) or len(url) > 2000:
+        raise ValueError("Use a link that starts with http:// or https://")
+    try:
+        data, ctype = _get(url, timeout=20)
+    except Exception as e:
+        raise ValueError(f"Couldn't download that link ({e}).")
+    ext = EXTS.get(ctype)
+    if ext is None or ext == "svg":   # SVG can carry scripts, so only plain pictures
+        raise ValueError("That link isn't a PNG, JPG, WebP or GIF picture.")
+    if len(data) > MAX_BYTES:
+        raise ValueError("That picture is too big (1.5 MB at most).")
+    return data, ext

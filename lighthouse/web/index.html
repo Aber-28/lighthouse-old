@@ -72,8 +72,13 @@
         <span id="pic-source" class="muted"></span>
         <button type="button" class="pill" data-pic="find">Find picture online</button>
         <button type="button" class="pill" data-pic="upload">Upload picture</button>
+        <button type="button" class="pill" data-pic="link">Use a link</button>
         <button type="button" class="pill" data-pic="initials">Use initials</button>
         <input type="file" id="pic-file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+      </div>
+      <div id="pic-link" class="row gap6" hidden>
+        <input id="pic-url" class="note" type="url" placeholder="https://… link to a picture" aria-label="Link to a picture">
+        <button type="button" class="primary" data-pic="use-link">Use it</button>
       </div>
     </div>
   </div>

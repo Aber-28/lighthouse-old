@@ -503,6 +503,13 @@ def make_handler(app):
                 if action == "find":
                     s.save_role({"avatar": ""}, rid)
                     e.find_picture(rid)
+                elif action == "url":
+                    try:
+                        data, ext = avatars.from_link(str(body.get("url", "")).strip())
+                    except ValueError as err:
+                        return self._send(400, {"error": str(err)})
+                    avatars.save(app.home, rid, data, ext)
+                    s.save_role({"avatar": "link", "avatar_v": time.time()}, rid)
                 elif action == "initials":
                     avatars.clear(app.home, rid)
                     s.save_role({"avatar": "", "avatar_v": time.time()}, rid)

@@ -124,9 +124,11 @@ function when(ts) {
   return soon ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : d.toLocaleDateString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' });
 }
 // A round dial, like a rev counter: a 270° arc that fills clockwise, the % in the middle, the label in the gap.
+// A window whose reset time has passed has started again, so its old figure no longer counts.
+const hasReset = (w) => !!(w && w.resets && w.resets * 1000 < Date.now());
 function meter(label, w) {
   if (!w) return '';
-  const pct = Math.max(0, Math.min(100, w.pct));
+  const pct = hasReset(w) ? 0 : Math.max(0, Math.min(100, w.pct));
   const cls = pct >= 95 ? 'bad' : pct >= 80 ? 'warn' : '';
   const C = 2 * Math.PI * 15, sweep = C * 0.75;
   const angle = 135 + 270 * (pct / 100), rad = (angle * Math.PI) / 180;
@@ -142,8 +144,9 @@ function meters(k, p) {
   const u = p.usage;
   if (p.checking_usage) return `<span class="meters muted small">checking usage…</span>`;
   if (!u || (!u.session && !u.week)) return `<button class="meters link small" data-usage-refresh="${k}" title="Runs a tiny request so ${esc(p.name)} reports its limits">Show usage</button>`;
-  const tip = [u.session && `Session (5 hours): ${Math.round(u.session.pct)}% used${u.session.resets ? ', resets ' + when(u.session.resets) : ''}`,
-    u.week && `Week: ${Math.round(u.week.pct)}% used${u.week.resets ? ', resets ' + when(u.week.resets) : ''}`,
+  const line = (name, w) => w && (hasReset(w) ? `${name}: has reset since the last check`
+    : `${name}: ${Math.round(w.pct)}% used${w.pct >= 100 ? ' (blocked)' : ''}${w.resets ? ', resets ' + when(w.resets) : ''}`);
+  const tip = [line('Session (5 hours)', u.session), line('Week', u.week),
     `Updated ${ago(u.updated)}. Click to check now.`].filter(Boolean).join('\n');
   return `<button class="meters" data-usage-refresh="${k}" title="${esc(tip)}" aria-label="${esc(p.name)} usage. ${esc(tip)}">${meter('5H', u.session)}${meter('WK', u.week)}</button>`;
 }
@@ -636,8 +639,9 @@ async function vaultAction(el, d) {
   else if (act === 'save') {
     await api('/api/vault/secret', { id: vaultEdit?.id, name: $('#v-name').value, username: $('#v-user').value, value: $('#v-value').value, note: $('#v-note').value });
     vaultEdit = null;
-  } else if (act === 'edit') vaultEdit = vault.secrets.find((x) => x.id === d.id);
-  else if (act === 'cancel-edit') vaultEdit = null;
+    document.querySelectorAll('#settings [id^="v-"]').forEach((i) => { i.value = ''; });   // ready for the next one
+  } else if (act === 'edit') { vaultEdit = vault.secrets.find((x) => x.id === d.id); document.querySelectorAll('#settings [id^="v-"]').forEach((i) => { i.value = ''; }); }
+  else if (act === 'cancel-edit') { vaultEdit = null; document.querySelectorAll('#settings [id^="v-"]').forEach((i) => { i.value = ''; }); }
   else if (act === 'delete') { if (!confirm('Delete this secret? Agents will no longer be able to use it.')) return; await api('/api/vault/delete', { id: d.id }); }
   else if (act === 'show') {
     const { value } = await api('/api/vault/reveal', { id: d.id });
@@ -869,16 +873,24 @@ $('#name-options').addEventListener('click', (ev) => {
 // Agent picture: found online from the character's name, uploaded by you, or initials.
 function drawPicture(r) {
   $('#role-pic').src = `/avatars/${r.id}?v=${r.avatar_v || 0}`;
-  $('#pic-source').textContent = r.avatar === 'upload' ? 'Your picture.' : r.avatar ? `Picture: ${r.avatar} (Wikipedia).` : 'No picture found, showing initials.';
+  $('#pic-source').textContent = r.avatar === 'upload' ? 'Your picture.' : r.avatar === 'link' ? 'Picture from your link.' : r.avatar ? `Picture: ${r.avatar} (Wikipedia).` : 'No picture found, showing initials.';
 }
-async function pictureAction(action, data) {
-  await api(`/api/roles/${editing}/picture`, { action, data });
+async function pictureAction(action, data, url) {
+  await api(`/api/roles/${editing}/picture`, { action, data, url });
   $('#pic-source').textContent = action === 'find' ? 'Looking online…' : 'Saved.';
   setTimeout(async () => { lastJson = ''; await refresh(); const r = roleById(editing); if (r) drawPicture(r); }, action === 'find' ? 4000 : 300);
 }
 $('#pic-tools').addEventListener('click', (ev) => {
   const b = ev.target.closest('[data-pic]'); if (!b) return;
   if (b.dataset.pic === 'upload') return $('#pic-file').click();
+  if (b.dataset.pic === 'link') { $('#pic-link').hidden = !$('#pic-link').hidden; if (!$('#pic-link').hidden) $('#pic-url').focus(); return; }
+  if (b.dataset.pic === 'use-link') {
+    const url = $('#pic-url').value.trim();
+    if (!/^https?:\/\//i.test(url)) return alert('Paste a link that starts with http:// or https://');
+    b.disabled = true;
+    return pictureAction('url', null, url).then(() => { $('#pic-link').hidden = true; $('#pic-url').value = ''; })
+      .catch((e) => alert(e.message)).finally(() => { b.disabled = false; });
+  }
   pictureAction(b.dataset.pic).catch((e) => alert(e.message));
 });
 $('#pic-file').addEventListener('change', (ev) => {

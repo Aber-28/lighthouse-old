@@ -251,7 +251,7 @@ class Engine:
 
         def go():
             r = self.store.role(role_id)
-            if not r or r["avatar"] == "upload":
+            if not r or r["avatar"] in ("upload", "link"):
                 return
             themes, custom = self.name_choice()
             labels = [t["label"] for t in names.THEMES if t["id"] in themes and t["id"] != "jobs"] + custom

@@ -6,6 +6,7 @@ Each runner takes the prompt and returns {"text", "session", "cost", "tokens"}.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -64,17 +65,46 @@ def _window(util, resets):
 
 
 def read_claude_usage(ev):
+    """Reads Claude Code's rate_limit_event. When Claude blocks a run ("rejected") it often sends no percentage,
+    so the window it names is marked as full (100%) rather than keeping the last, stale figure."""
     info = ev.get("rate_limit_info") or {}
     windows = info.get("unifiedWindows") or {}
     five, seven = windows.get("five_hour"), windows.get("seven_day")
     session = _window(five.get("utilization"), five.get("resetsAt")) if five else None
     week = _window(seven.get("utilization"), seven.get("resetsAt")) if seven else None
     kind = info.get("rateLimitType", "")
+    weekly = kind.startswith("seven_day")
     if not session and kind == "five_hour":
         session = _window(info.get("utilization"), info.get("resetsAt"))
-    if not week and kind == "seven_day":
+    if not week and weekly:
         week = _window(info.get("utilization"), info.get("resetsAt"))
+    if info.get("status") == "rejected":
+        full = {"pct": 100.0, "resets": _epoch(info.get("resetsAt"))}
+        if weekly:
+            week = full
+        else:
+            session = full
     note_usage("claude", session, week)
+
+
+def _epoch(value):
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return int(v / 1000) if v > 1e12 else int(v)   # milliseconds or seconds
+
+
+def note_limit_hit(cli, message):
+    """An AI refused a run because a limit is used up: show that window as full until it resets.
+    Claude Code's message looks like "Claude AI usage limit reached|1733270400" or "...resets 3pm"."""
+    m = re.search(r"\|(\d{10,13})", message or "")
+    resets = _epoch(m.group(1)) if m else None
+    which = "week" if re.search(r"week|7.day|seven", message or "", re.I) else "session"
+    if not resets:   # no time given: keep the known reset time, or check again in an hour
+        old = (USAGE.get(cli) or {}).get(which) or {}
+        resets = old.get("resets") if (old.get("resets") or 0) > time.time() else int(time.time()) + 3600
+    note_usage(cli, **{which: {"pct": 100.0, "resets": resets}})
 
 
 def _codex_limits(obj):
@@ -415,9 +445,24 @@ def run_mock(prompt, cwd, model="", access="safe", session="", on_event=None, pr
 RUNNERS = {"claude": run_claude, "codex": run_codex}
 
 
+LIMIT_RE = re.compile(r"usage limit|rate limit|limit reached|hit your limit|\b429\b|quota|too many requests", re.I)
+
+
 def runner(provider):
+    """The function that runs this AI. Any run it refuses because a limit is used up updates the usage meter,
+    so the dial never shows an old figure while you're blocked."""
     if os.environ.get("LIGHTHOUSE_MOCK") == "1":
-        return lambda *a, **k: run_mock(*a, provider=provider, **k)
-    if provider not in RUNNERS:
+        run = lambda *a, **k: run_mock(*a, provider=provider, **k)  # noqa: E731
+    elif provider in RUNNERS:
+        run = RUNNERS[provider]
+    else:
         raise ProviderError(f"Unknown AI '{provider}'. Use claude or codex.")
-    return RUNNERS[provider]
+
+    def go(*a, **k):
+        try:
+            return run(*a, **k)
+        except ProviderError as e:
+            if LIMIT_RE.search(str(e)):
+                note_limit_hit(provider, str(e))
+            raise
+    return go

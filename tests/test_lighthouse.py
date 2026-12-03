@@ -202,6 +202,21 @@ class LighthouseTest(unittest.TestCase):
         self.assertTrue(any(l["kind"] == "switch" for l in t["log"]))
         self.assertEqual(t["provider_used"], "codex")
         self.assertTrue(self.call("/api/state")["providers"]["claude"]["limited_until"])
+        self.assertEqual(self.call("/api/state")["providers"]["claude"]["usage"]["session"]["pct"], 100)
+
+    def test_usage_shows_blocked(self):
+        from lighthouse import providers
+        providers.USAGE.pop("claude", None)
+        providers.note_usage("claude", {"pct": 10.0, "resets": None})
+        providers.read_claude_usage({"rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour",
+                                                         "resetsAt": 1900000000}})
+        self.assertEqual(providers.USAGE["claude"]["session"], {"pct": 100.0, "resets": 1900000000})
+        providers.note_limit_hit("claude", "Claude AI usage limit reached|1900000123")
+        self.assertEqual(providers.USAGE["claude"]["session"]["resets"], 1900000123)
+        providers.note_limit_hit("claude", "You've hit your weekly limit")
+        week = providers.USAGE["claude"]["week"]
+        self.assertEqual(week["pct"], 100.0)
+        self.assertGreater(week["resets"], time.time())   # never stuck at 100% for good
 
     def test_review_and_merge(self):
         dev = self.role("Developer")
@@ -459,6 +474,19 @@ class LighthouseTest(unittest.TestCase):
         self.call("/api/vault/unlock", {"passphrase": "wrong passphrase!"}, expect=400)
         self.call("/api/vault/unlock", {"passphrase": "a long passphrase"})
         self.assertEqual(self.call("/api/vault")["secrets"][0]["name"], "Router")
+
+    def test_picture_from_link(self):
+        from lighthouse import avatars
+        r = self.role("Ops")
+        old = avatars._get
+        avatars._get = lambda url, timeout=15: (b"\x89PNGfake", "image/png") if url.endswith(".png") else (b"<svg/>", "image/svg+xml")
+        try:
+            self.call(f"/api/roles/{r['id']}/picture", {"action": "url", "url": "https://example.com/a.png"})
+            self.assertEqual(self.role("Ops")["avatar"], "link")
+            self.call(f"/api/roles/{r['id']}/picture", {"action": "url", "url": "https://example.com/a.svg"}, expect=400)
+            self.call(f"/api/roles/{r['id']}/picture", {"action": "url", "url": "file:///etc/passwd"}, expect=400)
+        finally:
+            avatars._get = old
 
     def test_parse_blocks(self):
         text = 'Hi\n```lighthouse-task\n{"role":"Ops","title":"t"}\n```\n```lighthouse-status\n{"state":"done"}\n```'
