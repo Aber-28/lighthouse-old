@@ -126,7 +126,10 @@ class LighthouseTest(unittest.TestCase):
         self.assertEqual(self.role("Writer")["id"], rid)
 
     def test_themed_names(self):
-        self.call("/api/settings", {"name_theme": "greek", "rename": True})
+        self.call("/api/settings", {"name_themes": ["greek", "marvel", "nonsense"], "name_customs": ["F1 drivers", "", "a", "b", "c"], "rename": "always"})
+        st = self.call("/api/state")["setup"]
+        self.assertEqual(st["name_themes"], ["greek", "marvel"])
+        self.assertEqual(st["name_customs"], ["F1 drivers", "a", "b"])
         end = time.time() + 5
         while time.time() < end and self.role_by_title("Researcher")["name"] == "Researcher":
             time.sleep(0.1)
@@ -193,6 +196,49 @@ class LighthouseTest(unittest.TestCase):
         os.environ["OPENAI_API_KEY"] = "x"
         self.assertNotIn("OPENAI_API_KEY", clean_env())
         del os.environ["OPENAI_API_KEY"]
+
+    def test_name_theme_rules(self):
+        from lighthouse.names import normalise, theme_hint
+        self.assertEqual(normalise([], []), (["jobs"], []))
+        self.assertEqual(normalise(["jobs", "marvel"], []), (["marvel"], []))
+        self.assertEqual(normalise(["jobs"], ["F1 drivers"]), ([], ["F1 drivers"]))
+        self.assertIn("Star Wars", theme_hint(["starwars", "lotr"], ["F1 drivers"]))
+        self.assertIn("F1 drivers", theme_hint(["starwars"], ["F1 drivers"]))
+        # older single-theme settings still work
+        self.app.store.set("name_theme", "norse")
+        self.app.store._run("DELETE FROM settings WHERE key IN ('name_themes','name_customs')")
+        self.assertEqual(self.app.engine.name_choice(), (["norse"], []))
+
+    def test_access_levels(self):
+        from lighthouse.engine import level, run_access
+        r = self.role("Ops")
+        self.assertEqual(r["access"], "inherit")
+        self.assertEqual(level(r, "autonomous"), "autonomous")
+        self.call("/api/settings", {"access_default": "strict"})
+        self.assertEqual(self.call("/api/state")["setup"]["access_default"], "strict")
+        self.assertEqual(run_access(level(r, "strict")), "readonly")
+        self.call("/api/roles", {**r, "access": "autonomous"})
+        self.assertEqual(level(self.role("Ops"), "strict"), "autonomous")
+        self.assertEqual(level({"access": "safe"}), "cautious")
+        self.call("/api/roles", {**r, "access": "everything"}, expect=400)
+
+    def test_profile_and_skills(self):
+        r = self.role("Ops")
+        end = time.time() + 5
+        while time.time() < end and not self.call(f"/api/roles/{r['id']}")["profile"]:
+            self.app.engine.fill_profiles()
+        self.assertIn("## Who", self.call(f"/api/roles/{r['id']}")["profile"])
+        self.call(f"/api/roles/{r['id']}/profile", {"extra": "Never touch the NAS."})
+        self.assertIn("Never touch the NAS.", self.app.engine.prompt(self.app.store.role(r["id"]), {"id": 1, "title": "x", "details": "", "answer": "", "question": ""}))
+        self.call(f"/api/roles/{r['id']}/skill", {"name": "Restart Docker App", "content": "Use when an app hangs.\n1. Restart it."})
+        skills = self.call(f"/api/roles/{r['id']}")["skill_list"]
+        self.assertEqual(skills[0]["name"], "restart-docker-app.md")
+        self.call(f"/api/roles/{r['id']}/skill", {"name": "restart-app", "content": "Use when.", "old": "restart-docker-app.md"})
+        self.assertEqual([k["name"] for k in self.call(f"/api/roles/{r['id']}")["skill_list"]], ["restart-app.md"])
+        self.call(f"/api/roles/{r['id']}/skill-delete", {"name": "restart-app.md"})
+        self.assertEqual(self.call(f"/api/roles/{r['id']}")["skill_list"], [])
+        names = self.call("/api/suggest-name", {"title": "Researcher", "job": "Finds"})["names"]
+        self.assertGreaterEqual(len(names), 1)
 
     def test_parse_blocks(self):
         text = 'Hi\n```lighthouse-task\n{"role":"Ops","title":"t"}\n```\n```lighthouse-status\n{"state":"done"}\n```'

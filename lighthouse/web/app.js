@@ -4,6 +4,35 @@ const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const money = (n) => '$' + (n || 0).toFixed(2);
 const ago = (t) => { const s = Date.now() / 1000 - t; return s < 60 ? 'just now' : s < 3600 ? Math.floor(s / 60) + ' min ago' : s < 86400 ? Math.floor(s / 3600) + ' h ago' : Math.floor(s / 86400) + ' d ago'; };
 const AI = { claude: 'Claude Code', codex: 'Codex' };
+const ACCESS = { autonomous: 'Autonomous', cautious: 'Cautious', strict: 'Supervised', full: 'Autonomous', safe: 'Cautious' };
+const ACCESS_STOPS = ['strict', 'cautious', 'autonomous'];
+const ACCESS_ABOUT = {
+  strict: '<b>Supervised.</b> Can only look. You approve every step that changes anything, even small ones.',
+  cautious: '<b>Cautious.</b> Gets on with normal work, small commands and quick scripts. Asks before anything destructive or any big change (installing software, changing settings, restarting services).',
+  autonomous: '<b>Autonomous.</b> Works on its own. Asks only before something destructive, like deleting data or wiping a disk.',
+};
+const teamLevel = () => state.setup.access_default || 'cautious';
+const levelOf = (r) => r.access === 'inherit' ? teamLevel() : ({ full: 'autonomous', safe: 'cautious' }[r.access] || r.access);
+// The agent window's slider. "Same as the team" stores "inherit" and follows the team slider.
+function setAccess(value) {
+  const f = $('#role-form'), inherit = value === 'inherit';
+  const v = inherit ? teamLevel() : ACCESS_STOPS.includes(value) ? value : ({ full: 'autonomous', safe: 'cautious' }[value] || 'cautious');
+  f.elements.access.value = inherit ? 'inherit' : v;
+  $('#access-inherit').checked = inherit;
+  $('#team-level').textContent = ACCESS[teamLevel()];
+  $('#access-slider').disabled = inherit;
+  $('#access-slider').value = ACCESS_STOPS.indexOf(v);
+  $('#access-slider').setAttribute('aria-valuetext', ACCESS[v]);
+  $('#access-about').innerHTML = ACCESS_ABOUT[v];
+}
+function drawTeamAccess() {
+  const v = teamLevel();
+  if (document.activeElement !== $('#team-slider')) $('#team-slider').value = ACCESS_STOPS.indexOf(v);
+  $('#team-slider').setAttribute('aria-valuetext', ACCESS[v]);
+  $('#team-access-label').textContent = ACCESS[v];
+  const own = state.roles.filter((r) => r.access !== 'inherit').length;
+  $('#team-access-about').textContent = (own ? `Applies to every agent set to follow the team (${own} ha${own === 1 ? 's its' : 've their'} own setting). ` : 'Applies to every agent. ') + ACCESS_ABOUT[v].replace(/<[^>]+>/g, '').split('. ').slice(1).join('. ');
+}
 
 const LOOKS = [
   { id: 'harbour', label: 'Harbour', about: 'Calm, light and clear', colors: ['#F7F5EF', '#0F6B63', '#E39A2D', '#1C1B18'] },
@@ -78,6 +107,7 @@ const KIND = { review: 'Review', hire: 'Hire' };
 
 function render() {
   $('#version').textContent = 'v' + state.version;
+  drawTeamAccess();
   $('#update-dot').hidden = !state.update?.available;
   $('#open-update').title = state.update?.available ? `Version ${state.update.latest} is ready` : 'Check for updates';
   $('#providers').innerHTML = providerPills();
@@ -91,13 +121,13 @@ function render() {
     const pct = r.budget > 0 ? Math.min(100, (r.spent / r.budget) * 100) : 0;
     const status = r.working_on ? `Working on #${r.working_on}` : 'Idle';
     const named = r.name.toLowerCase() !== r.title.toLowerCase();
-    return `<button class="card role" data-role="${r.id}">
+    return `<button class="card role" data-role="${r.id}" title="Click to rename or change ${esc(r.name)}">
       <div class="row between"><span class="role-name">${esc(r.name)} ${r.is_lead ? '<span class="lead-badge">LEAD</span>' : ''}</span><span class="muted small">${status}</span></div>
       ${named ? `<div class="role-title">${esc(r.title)}</div>` : ''}
       <div class="muted small">${esc(r.job)}</div>
       ${r.budget > 0 ? `<div class="bar"><div style="width:${pct}%" class="${pct >= 100 ? 'over' : ''}"></div></div>
       <div class="row between small muted"><span>Est. spend / budget</span><span class="mono">${money(r.spent)} / ${money(r.budget)}</span></div>` : ''}
-      <div class="small muted">${AI[r.provider]}${r.model ? ' · ' + esc(r.model) : ''} · ${r.access === 'full' ? 'full access' : 'safe'} · ${r.skills} skill${r.skills === 1 ? '' : 's'}${r.review ? ' · reviewed' : ''}</div>
+      <div class="small muted">${AI[r.provider]}${r.model ? ' · ' + esc(r.model) : ''} · ${ACCESS[levelOf(r)]}${r.access === 'inherit' ? '' : ' (own)'} · ${r.skills} skill${r.skills === 1 ? '' : 's'}${r.review ? ' · reviewed' : ''}</div>
     </button>`;
   }).join('') || '<p class="muted">No agents yet.</p>';
 
@@ -275,7 +305,25 @@ document.addEventListener('submit', async (ev) => {
 
 
 // Setup wizard (first run): account → AI → agent names → look → team → done.
-let wiz = { step: 0, team: 'full', nameTheme: null, nameCustom: '', look: null, error: '' };
+const freshWiz = () => ({ step: 0, team: 'full', nameThemes: null, nameCustoms: null, look: null, error: '' });
+let wiz = freshWiz();
+
+// Name themes: pick as many as you like ("Plain job titles" stands alone), plus up to three of your own.
+function toggleTheme(list, id) {
+  if (id === 'jobs') return ['jobs'];
+  const next = list.includes(id) ? list.filter((x) => x !== id) : [...list.filter((x) => x !== 'jobs'), id];
+  return next.length ? next : ['jobs'];
+}
+function nameGrid(themes, picked, customs, attr, prefix) {
+  return `<div class="choices">${themes.filter((t) => t.id !== 'custom').map((t) => `<button class="choice" ${attr}="${t.id}" aria-pressed="${picked.includes(t.id)}"><b>${esc(t.label)}</b></button>`).join('')}</div>
+    <div class="form" style="margin-top:10px"><span class="small muted">Your own themes (up to ${state.setup.max_custom || 3}), for example "F1 drivers", "Studio Ghibli", "Maltese history":</span>
+    <div class="row">${[0, 1, 2].map((i) => `<input id="${prefix}-c${i}" class="note" maxlength="60" placeholder="Your theme ${i + 1}" value="${esc(customs[i] || '')}" aria-label="Your theme ${i + 1}">`).join('')}</div></div>`;
+}
+const readCustoms = (prefix) => [0, 1, 2].map((i) => $(`#${prefix}-c${i}`)?.value.trim() || '').filter(Boolean);
+function themeSummary(themes, customs) {
+  const labels = themes.filter((t) => t !== 'jobs' || !customs.length).map((id) => state.setup.themes.find((t) => t.id === id)?.label).filter(Boolean);
+  return [...labels, ...customs].join(', ');
+}
 const WSTEPS = ['Welcome', 'Your AI', 'Agent names', 'Look', 'Team', 'Done'];
 
 function choiceGrid(items, current, attr) {
@@ -286,7 +334,7 @@ function choiceGrid(items, current, attr) {
 
 function renderWizard() {
   const s = state.setup;
-  wiz.nameTheme ??= s.name_theme; wiz.look ??= s.theme; if (!wiz.nameCustom) wiz.nameCustom = s.name_custom || '';
+  wiz.nameThemes ??= [...s.name_themes]; wiz.nameCustoms ??= [...s.name_customs]; wiz.look ??= s.theme;
   const step = wiz.step;
   let body = '';
   if (step === 0) {
@@ -301,8 +349,8 @@ function renderWizard() {
     body = `<h3>Connect your AI</h3><p>Agents run on Claude Code and/or Codex, using your own subscription sign-in (never API keys). You need at least one.</p>${rows}`;
   } else if (step === 2) {
     body = `<h3>How should agents be named?</h3><p>Every agent gets a name that fits its job, picked from a theme you like.</p>
-      ${choiceGrid(s.themes, wiz.nameTheme, 'data-name-theme')}
-      ${wiz.nameTheme === 'custom' ? `<div class="form" style="margin-top:8px"><label>Your theme <input id="w-custom" maxlength="80" placeholder="e.g. Pixar films, F1 drivers, Studio Ghibli" value="${esc(wiz.nameCustom)}"></label></div>` : ''}`;
+      <p class="small muted">Pick as many as you like. Each agent gets the name that suits its job best.</p>
+      ${nameGrid(s.themes, wiz.nameThemes, wiz.nameCustoms, 'data-name-theme', 'w')}`;
   } else if (step === 3) {
     body = `<h3>Pick a look</h3><p>You can change it any time in Settings.</p>${choiceGrid(LOOKS, wiz.look, 'data-look')}`;
   } else if (step === 4) {
@@ -312,14 +360,13 @@ function renderWizard() {
     ], wiz.team, 'data-team')}`;
   } else {
     const ready = Object.values(state.providers).filter((p) => p.ok).map((p) => p.name);
-    const theme = s.themes.find((t) => t.id === wiz.nameTheme);
     body = `<h3>All set</h3><ul>
       <li>Account: <b>${esc(s.account || 'not created')}</b></li>
       <li>AI ready: <b>${esc(ready.join(' and ') || 'none yet (set it up from the top bar later)')}</b></li>
-      <li>Agent names: <b>${esc(wiz.nameTheme === 'custom' ? wiz.nameCustom : theme?.label)}</b></li>
+      <li>Agent names: <b>${esc(themeSummary(wiz.nameThemes, wiz.nameCustoms))}</b></li>
       <li>Look: <b>${esc(LOOKS.find((l) => l.id === wiz.look)?.label)}</b></li>
       <li>Team: <b>${wiz.team === 'lead' ? 'just the Lead' : 'Lead + three helpers'}</b></li></ul>
-      ${wiz.nameTheme !== 'jobs' ? '<p class="small muted">Your agents will get their new names over the next few seconds.</p>' : ''}
+      ${!(wiz.nameThemes.length === 1 && wiz.nameThemes[0] === 'jobs' && !wiz.nameCustoms.length) ? '<p class="small muted">Your agents will get their new names over the next few seconds.</p>' : ''}
       <p class="small muted">Lighthouse already starts by itself with the computer, and you can change everything later in Settings.</p>`;
   }
   const html = `<div class="wizard"><div class="wizard-head"><img src="/favicon.svg" alt="" width="40" height="40" class="mark"><h1>Set up Lighthouse</h1></div>
@@ -347,12 +394,12 @@ async function wizardNext(dir) {
       await api('/api/setup/account', { username: u, password: p });
     }
     if (wiz.step === 2) {
-      if (wiz.nameTheme === 'custom') { wiz.nameCustom = $('#w-custom')?.value.trim() || ''; if (!wiz.nameCustom) throw new Error('Type a theme, or pick one of the others.'); }
+      wiz.nameCustoms = readCustoms('w');
     }
     if (wiz.step === 3) await api('/api/settings', { theme: wiz.look });
     if (dir === 'finish') {
       await api('/api/setup/team', { mode: wiz.team });
-      await api('/api/settings', { name_theme: wiz.nameTheme, name_custom: wiz.nameCustom, rename: true, theme: wiz.look, done: true });
+      await api('/api/settings', { name_themes: wiz.nameThemes, name_customs: wiz.nameCustoms, rename: 'always', theme: wiz.look, done: true });
     } else wiz.step += 1;
   } catch (e) { wiz.error = e.message; }
   $('#wizard').dataset.last = '';
@@ -404,13 +451,15 @@ async function applyUpdate() {
 }
 
 // Settings
+let setNames = null;   // name themes being picked in Settings, not saved yet
 function renderSettings() {
   const s = state.setup;
   const html = `<h3>Settings</h3>
     <h4>Look</h4>${choiceGrid(LOOKS, s.theme, 'data-set-look')}
-    <h4>Agent names</h4>${choiceGrid(s.themes, s.name_theme, 'data-set-names')}
-    ${s.name_theme === 'custom' ? `<div class="form" style="margin-top:6px"><label>Your theme <input id="s-custom" maxlength="80" value="${esc(s.name_custom)}"></label></div>` : ''}
-    <div class="row gap8" style="margin-top:8px"><button class="ghost" data-rename>Rename all agents now</button><span class="small muted">New agents always use the theme.</span></div>
+    <h4>Agent names</h4><p class="small muted">Now: ${esc(themeSummary(s.name_themes, s.name_customs))}. Pick as many as you like.</p>
+    ${nameGrid(s.themes, setNames ?? s.name_themes, s.name_customs, 'data-set-names', 's')}
+
+    <div class="row gap8 wrap" style="margin-top:8px"><button class="primary" data-save-names>Save</button><button class="ghost" data-rename>Save and rename everyone</button><span class="small muted">Save keeps current names; new agents use the themes.</span></div>
     <h4>Account</h4><p class="small">${s.account ? 'Signed in as <b>' + esc(s.account) + '</b>' : 'No account yet.'}</p>
     <div class="form"><div class="row"><label>${s.account ? 'New password' : 'Username'} <input id="s-a" ${s.account ? 'type="password" autocomplete="new-password"' : 'autocomplete="username"'}></label>
       ${s.account ? '' : '<label>Password <input id="s-b" type="password" autocomplete="new-password"></label>'}
@@ -440,11 +489,16 @@ function openTaskForm() {
 function openRoleForm(role) {
   const f = $('#role-form');
   f.reset(); formError(f);
-  for (const k of ['id', 'name', 'title', 'job', 'provider', 'model', 'access', 'budget']) f.elements[k].value = role ? (role[k] ?? '') : (k === 'provider' ? 'claude' : k === 'access' ? 'safe' : '');
+  for (const k of ['id', 'name', 'title', 'job', 'provider', 'model', 'access', 'budget']) f.elements[k].value = role ? (role[k] ?? '') : (k === 'provider' ? 'claude' : k === 'access' ? 'cautious' : '');
+  setAccess(role ? role.access : 'inherit');
   if (role && !role.budget) f.elements.budget.value = '';
   f.elements.review.checked = !!role?.review;
+  $('#name-options').hidden = true; $('#name-options').innerHTML = ''; shownNames = [];
   $('#role-delete').hidden = !role || !!role.is_lead;
-  f.querySelector('h3').textContent = role ? `${role.name}` : 'New agent';
+  $('#role-head').textContent = role ? `${role.name}${role.name !== role.title ? ' · ' + role.title : ''}` : 'New agent';
+  editing = role ? role.id : null;
+  showTab('settings');
+  $('#role-tabs').querySelectorAll('[data-tab=profile],[data-tab=skills]').forEach((t) => { t.hidden = !role; });
   $('#role-dialog').showModal();
 }
 
@@ -468,19 +522,104 @@ $('#role-form').addEventListener('submit', async (ev) => {
       if (!confirm('Remove this agent? Their skills folder stays on disk.')) return;
       await api(`/api/roles/${f.elements.id.value}/delete`, {});
     } else {
-      if (!f.elements.name.value.trim() && state.setup.name_theme !== 'jobs') { btn.textContent = 'Picking a name…'; }
+      if (!f.elements.name.value.trim() && !(state.setup.name_themes.join() === 'jobs' && !state.setup.name_customs.length)) { btn.textContent = 'Picking a name…'; }
       await api('/api/roles', { id: f.elements.id.value ? +f.elements.id.value : null, name: f.elements.name.value, title: f.elements.title.value, job: f.elements.job.value, provider: f.elements.provider.value, model: f.elements.model.value, access: f.elements.access.value, budget: f.elements.budget.value || 0, review: f.elements.review.checked });
     }
     $('#role-dialog').close(); refresh();
   } catch (e) { formError(f, e.message); } finally { if (btn) { btn.disabled = false; btn.textContent = action === 'delete' ? 'Remove' : 'Save'; } }
 });
 
-$('#suggest-name').addEventListener('click', async (ev) => {
-  const f = $('#role-form'), b = ev.currentTarget;
-  if (!f.elements.title.value.trim()) return formError(f, 'Type the job title first.');
+// Name ideas: ask the AI for a few names from your themes; click one to use it, or type your own.
+let shownNames = [];
+async function suggestNames(more) {
+  const f = $('#role-form'), b = $('#suggest-name'), box = $('#name-options');
+  if (!f.elements.title.value.trim()) { f.elements.title.focus(); return formError(f, 'Type the job title first, so the names can fit it.'); }
+  formError(f);
+  if (!more) shownNames = [];
   b.disabled = true; b.textContent = 'Thinking…';
-  try { f.elements.name.value = (await api('/api/suggest-name', { title: f.elements.title.value, job: f.elements.job.value, id: f.elements.id.value ? +f.elements.id.value : null })).name; formError(f); }
-  catch (e) { formError(f, e.message); } finally { b.disabled = false; b.textContent = 'Suggest'; }
+  box.hidden = false;
+  if (!more) box.innerHTML = '<span class="small muted">Finding names that fit…</span>';
+  try {
+    const { names } = await api('/api/suggest-name', { title: f.elements.title.value, job: f.elements.job.value, id: f.elements.id.value ? +f.elements.id.value : null, avoid: shownNames });
+    shownNames = [...shownNames, ...names];
+    box.innerHTML = `<span class="small muted">Pick one, or type your own above:</span>
+      <div class="row wrap gap6">${shownNames.map((n) => `<button type="button" class="pill name-pick" data-pick-name="${esc(n)}">${esc(n)}</button>`).join('')}
+      <button type="button" class="pill" data-more-names>More ideas</button></div>`;
+  } catch (e) { box.innerHTML = ''; box.hidden = true; formError(f, e.message); }
+  finally { b.disabled = false; b.textContent = 'Suggest names'; }
+}
+$('#suggest-name').addEventListener('click', () => suggestNames(false));
+$('#name-options').addEventListener('click', (ev) => {
+  const el = ev.target.closest('button'); if (!el) return;
+  ev.stopPropagation();
+  if (el.dataset.pickName) {
+    $('#role-form').elements.name.value = el.dataset.pickName;
+    $('#name-options').querySelectorAll('[data-pick-name]').forEach((x) => x.setAttribute('aria-pressed', x === el));
+  } else if ('moreNames' in el.dataset) suggestNames(true);
+});
+
+// Agent window: Settings / Profile / Skills tabs
+let editing = null;   // id of the agent open in the window
+function showTab(tab) {
+  $('#role-tabs').querySelectorAll('[data-tab]').forEach((t) => t.setAttribute('aria-selected', t.dataset.tab === tab));
+  $('#role-dialog').querySelectorAll('[data-pane]').forEach((p) => { p.hidden = p.dataset.pane !== tab; });
+  if (tab !== 'settings' && editing) loadAgent(tab);
+}
+const paneError = (tab, msg) => { const p = $(`[data-pane=${tab}] .error`); p.textContent = msg || ''; p.hidden = !msg; };
+
+async function loadAgent(tab) {
+  const r = await api('/api/roles/' + editing);
+  if (tab === 'profile') {
+    $('#p-profile').value = r.profile || '';
+    $('#p-profile').placeholder = r.profile ? '' : 'Being written… click "Write the profile again" if it stays empty.';
+    $('#p-extra').value = r.extra || '';
+    paneError('profile');
+  } else {
+    $('#skill-list').innerHTML = r.skill_list.map((k) => `<div class="skill-row"><div class="grow"><b class="mono small">${esc(k.name.replace(/\.md$/, ''))}</b>
+        <span class="about small muted">${esc(k.about)} · ${ago(k.mtime)}</span></div>
+        <button type="button" class="ghost" data-edit-skill="${esc(k.name)}">Edit</button>
+        <button type="button" class="ghost danger" data-del-skill="${esc(k.name)}">Delete</button></div>`).join('')
+      || '<p class="muted small">No skills yet. The agent adds them as it learns, or add one below.</p>';
+  }
+}
+function clearSkillForm() { $('#k-old').value = ''; $('#k-name').value = ''; $('#k-content').value = ''; $('#skill-form-title').textContent = 'Add a skill'; paneError('skills'); }
+
+$('#access-slider').addEventListener('input', (ev) => setAccess(ACCESS_STOPS[+ev.target.value]));
+$('#access-inherit').addEventListener('change', (ev) => setAccess(ev.target.checked ? 'inherit' : teamLevel()));
+$('#team-slider').addEventListener('change', async (ev) => {
+  const v = ACCESS_STOPS[+ev.target.value];
+  state.setup.access_default = v; drawTeamAccess();
+  try { await api('/api/settings', { access_default: v }); lastJson = ''; refresh(); } catch (e) { alert(e.message); }
+});
+$('#team-slider').addEventListener('input', (ev) => { $('#team-access-label').textContent = ACCESS[ACCESS_STOPS[+ev.target.value]]; });
+$('#role-tabs').addEventListener('click', (ev) => { const t = ev.target.closest('[data-tab]'); if (t) showTab(t.dataset.tab); });
+$('#role-dialog').addEventListener('click', async (ev) => {
+  const el = ev.target.closest('button'); if (!el) return;
+  try {
+    if ('closeRole' in el.dataset) $('#role-dialog').close();
+    else if (el.id === 'p-save') {
+      await api(`/api/roles/${editing}/profile`, { profile: $('#p-profile').value, extra: $('#p-extra').value });
+      el.textContent = 'Saved ✓'; setTimeout(() => { el.textContent = 'Save'; }, 1500);
+    } else if (el.id === 'p-rewrite') {
+      if ($('#p-profile').value.trim() && !confirm('Replace the profile with a newly written one? Your additions stay.')) return;
+      el.disabled = true; el.textContent = 'Writing…';
+      const r = await api(`/api/roles/${editing}/profile`, { rewrite: true });
+      $('#p-profile').value = r.profile;
+      el.disabled = false; el.textContent = 'Write the profile again';
+    } else if (el.dataset.editSkill) {
+      const k = await api(`/api/skill?role=${editing}&name=${encodeURIComponent(el.dataset.editSkill)}`);
+      $('#k-old').value = k.name; $('#k-name').value = k.name.replace(/\.md$/, ''); $('#k-content').value = k.content;
+      $('#skill-form-title').textContent = 'Edit skill'; $('#k-content').focus();
+    } else if (el.dataset.delSkill) {
+      if (!confirm('Delete this skill?')) return;
+      await api(`/api/roles/${editing}/skill-delete`, { name: el.dataset.delSkill });
+      clearSkillForm(); loadAgent('skills'); refresh();
+    } else if (el.id === 'k-clear') clearSkillForm();
+    else if (el.id === 'k-save') {
+      await api(`/api/roles/${editing}/skill`, { name: $('#k-name').value, content: $('#k-content').value, old: $('#k-old').value || null });
+      clearSkillForm(); loadAgent('skills'); refresh();
+    }
+  } catch (e) { paneError(el.closest('[data-pane]')?.dataset.pane || 'settings', e.message); el.disabled = false; }
 });
 
 // Clicks
@@ -515,17 +654,20 @@ document.addEventListener('click', async (ev) => {
     else if (d.retry) { await api(`/api/tasks/${d.retry}/retry`, {}); refresh(); }
     // wizard
     else if (d.wiz) { el.disabled = true; await wizardNext(d.wiz); }
-    else if (d.nameTheme) { wiz.nameTheme = d.nameTheme; renderWizard(); }
+    else if (d.nameTheme) { wiz.nameCustoms = readCustoms('w'); wiz.nameThemes = toggleTheme(wiz.nameThemes, d.nameTheme); $('#wizard').dataset.last = ''; renderWizard(); }
     else if (d.look) { wiz.look = d.look; applyLook(d.look); renderWizard(); }
     else if (d.team) { wiz.team = d.team; renderWizard(); }
     // settings
     else if (d.setLook) { applyLook(d.setLook); await api('/api/settings', { theme: d.setLook }); await refresh(); }
-    else if (d.setNames) { await api('/api/settings', { name_theme: d.setNames, name_custom: state.setup.name_custom }); await refresh(); }
+    else if (d.setNames) { setNames = toggleTheme(setNames ?? state.setup.name_themes, d.setNames); $('#settings').dataset.last = ''; renderSettings(); }
+    else if ('saveNames' in d) {
+      await api('/api/settings', { name_themes: setNames ?? state.setup.name_themes, name_customs: readCustoms('s') });
+      setNames = null; el.textContent = 'Saved ✓'; lastJson = ''; await refresh(); $('#settings').dataset.last = ''; renderSettings();
+    }
     else if ('rename' in d) {
-      const custom = $('#s-custom')?.value.trim();
       el.disabled = true; el.textContent = 'Renaming…';
-      await api('/api/settings', { name_theme: state.setup.name_theme, name_custom: custom ?? state.setup.name_custom, rename: true });
-      setTimeout(() => { el.disabled = false; el.textContent = 'Rename all agents now'; }, 4000);
+      await api('/api/settings', { name_themes: setNames ?? state.setup.name_themes, name_customs: readCustoms('s'), rename: 'always' }); setNames = null;
+      setTimeout(() => { el.disabled = false; el.textContent = 'Save and rename everyone'; lastJson = ''; refresh(); }, 4000);
     } else if ('saveAccount' in d) {
       const s = state.setup;
       const body = s.account ? { username: s.account, password: $('#s-a').value } : { username: $('#s-a').value.trim(), password: $('#s-b').value };
@@ -533,10 +675,10 @@ document.addEventListener('click', async (ev) => {
       alert(s.account ? 'Password changed. Other devices need to sign in again.' : 'Account created.');
       lastJson = ''; refresh();
     } else if ('logout' in d) { await api('/api/logout', {}); location.reload(); }
-    else if ('rerun' in d) { await api('/api/settings', { done: false }); $('#settings-dialog').close(); wiz = { step: 0, team: 'full', nameTheme: null, nameCustom: '', look: null, error: '' }; lastJson = ''; refresh(); }
+    else if ('rerun' in d) { await api('/api/settings', { done: false }); $('#settings-dialog').close(); wiz = freshWiz(); lastJson = ''; refresh(); }
   } catch (e) { alert(e.message); el.disabled = false; }
 });
-$('#settings-dialog').addEventListener('close', () => { $('#settings').dataset.last = ''; });
+$('#settings-dialog').addEventListener('close', () => { $('#settings').dataset.last = ''; setNames = null; });
 
 refresh();
 setInterval(refresh, 2000);

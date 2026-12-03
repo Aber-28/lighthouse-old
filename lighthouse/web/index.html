@@ -30,6 +30,12 @@
 
 <div class="layout">
   <aside class="col-roles">
+    <div class="card team-access">
+      <div class="row between"><b class="small">Team access</b><span id="team-access-label" class="small"></span></div>
+      <input type="range" id="team-slider" min="0" max="2" step="1" value="1" aria-label="Access level for the whole team">
+      <div class="access-stops" aria-hidden="true"><span>Supervised</span><span>Cautious</span><span>Autonomous</span></div>
+      <p class="small muted" id="team-access-about"></p>
+    </div>
     <h2>Team</h2>
     <div id="roles"></div>
   </aside>
@@ -58,33 +64,72 @@
   </form>
 </dialog>
 
-<dialog id="role-dialog">
-  <form method="dialog" id="role-form" class="form">
-    <h3>Agent</h3>
+<dialog id="role-dialog" class="wide">
+  <h3 id="role-head" class="dialog-title">Agent</h3>
+  <div class="tabs" role="tablist" id="role-tabs">
+    <button type="button" role="tab" data-tab="settings" aria-selected="true">Settings</button>
+    <button type="button" role="tab" data-tab="profile" aria-selected="false">Profile</button>
+    <button type="button" role="tab" data-tab="skills" aria-selected="false">Skills</button>
+  </div>
+
+  <form method="dialog" id="role-form" class="form" data-pane="settings">
     <input type="hidden" name="id">
+    <div class="row">
+      <label>Name <input name="name" maxlength="40" placeholder="Leave empty to pick one from your themes"></label>
+      <button type="button" class="ghost" id="suggest-name" style="align-self:flex-end">Suggest names</button>
+    </div>
+    <div id="name-options" class="name-options" hidden></div>
     <label>Job title <input name="title" required maxlength="40" placeholder="Network Engineer"></label>
     <label>What they do <input name="job" maxlength="300" placeholder="Looks after the home network, VLANs and the firewall"></label>
-    <div class="row">
-      <label>Name <input name="name" maxlength="40" placeholder="Picked from your theme"></label>
-      <button type="button" class="ghost" id="suggest-name" style="align-self:flex-end">Suggest</button>
-    </div>
     <div class="row">
       <label>AI <select name="provider"><option value="claude">Claude Code</option><option value="codex">Codex</option></select></label>
       <label>Model <input name="model" placeholder="default"></label>
     </div>
-    <div class="row">
-      <label>Access <select name="access"><option value="safe">Safe: asks before risky steps</option><option value="full">Full: no permission checks</option></select></label>
-      <label>Monthly budget ($) <input name="budget" type="number" min="0" step="0.5" placeholder="0 = no limit"></label>
+    <input type="hidden" name="access">
+    <div class="access">
+      <label class="check"><input type="checkbox" id="access-inherit"><span>Same as the team (<span id="team-level"></span>)</span></label>
+      <span class="small muted">How much can they do on their own?</span>
+      <input type="range" id="access-slider" min="0" max="2" step="1" value="1" aria-label="Access level" list="access-stops">
+      <div class="access-stops" aria-hidden="true"><span>Supervised</span><span>Cautious</span><span>Autonomous</span></div>
+      <p id="access-about" class="small"></p>
     </div>
+    <label>Monthly budget ($) <input name="budget" type="number" min="0" step="0.5" placeholder="0 = no limit"></label>
     <label class="check"><input type="checkbox" name="review"> A teammate reviews their finished work before it's used</label>
     <p class="hint">Budgets use Claude Code's estimated cost (what the work would cost on the API; you pay your subscription). Codex reports tokens only.</p>
     <p class="error" hidden></p>
     <div class="row end">
       <button value="delete" formnovalidate class="ghost danger" id="role-delete">Remove</button>
       <span class="spacer"></span>
-      <button value="cancel" formnovalidate class="ghost">Cancel</button><button value="ok" class="primary">Save</button>
+      <button value="cancel" formnovalidate class="ghost">Close</button><button value="ok" class="primary">Save</button>
     </div>
   </form>
+
+  <div class="form" data-pane="profile" hidden>
+    <p class="hint">This is who the agent is. Lighthouse writes it from their name and job; change anything you like.</p>
+    <label>Profile <textarea id="p-profile" rows="11"></textarea></label>
+    <label>Your additions (the agent always follows these) <textarea id="p-extra" rows="4" placeholder="For example: The NAS is at 192.168.1.10. Never touch the Home Assistant VM. Keep answers short."></textarea></label>
+    <p class="error" hidden></p>
+    <div class="row">
+      <button type="button" class="ghost" id="p-rewrite">Write the profile again</button>
+      <span class="spacer"></span>
+      <button type="button" class="ghost" data-close-role>Close</button><button type="button" class="primary" id="p-save">Save</button>
+    </div>
+  </div>
+
+  <div class="form" data-pane="skills" hidden>
+    <p class="hint">Skills are playbooks the agent reads before every task. It writes its own as it learns; you can add or change them too.</p>
+    <div id="skill-list" class="skill-list"></div>
+    <h4 id="skill-form-title">Add a skill</h4>
+    <input type="hidden" id="k-old">
+    <label>Name <input id="k-name" maxlength="60" placeholder="restart-a-docker-app"></label>
+    <label>What to do <textarea id="k-content" rows="7" placeholder="First line: when to use it.&#10;Then the steps, one per line."></textarea></label>
+    <p class="error" hidden></p>
+    <div class="row">
+      <button type="button" class="ghost" id="k-clear">New skill</button>
+      <span class="spacer"></span>
+      <button type="button" class="ghost" data-close-role>Close</button><button type="button" class="primary" id="k-save">Save skill</button>
+    </div>
+  </div>
 </dialog>
 
 <dialog id="settings-dialog">

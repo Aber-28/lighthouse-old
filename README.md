@@ -37,8 +37,9 @@ Open Lighthouse and a short setup wizard walks you through it:
 
 1. **Account**: the username and password you'll use to sign in from other devices.
 2. **Your AI**: install Claude Code and/or Codex and sign in with your own subscription, all from the page.
-3. **Agent names**: pick a theme (Marvel, DC, Star Wars, The Lord of the Rings, Greek or Norse myths, famous
-   scientists, classic films, or your own). Every agent gets a name that fits its job.
+3. **Agent names**: pick as many themes as you like (Marvel, DC, Star Wars, Star Trek, The Lord of the Rings,
+   Harry Potter, Pixar, anime, video games, myths, scientists, space, music and more) and up to three of your
+   own. Every agent gets a name that fits its job.
 4. **Look**: six themes: Harbour, Night Watch, Comic, Terminal, Synthwave and Paper.
 5. **Team**: start with a Lead plus three helpers, or just the Lead, who hires people as your goals need them.
 
@@ -49,12 +50,14 @@ Change any of it later under Settings (the gear icon).
 | | |
 |---|---|
 | **Goals and the Lead** | Give the Lead a goal. It makes a plan, hands parts to teammates, and proposes hires when nobody fits. You approve every hire. |
-| **Agents** | Each has a name, a job title, an AI (Claude Code or Codex), an access level and an optional budget. Each has its own workspace folder. |
+| **Agents** | Each has a name, a job title, an AI (Claude Code or Codex), an access level and an optional budget. Click an agent to rename it (or pick from suggested names), edit its **profile**, and see or add its **skills**. |
+| **Profiles** | Lighthouse writes a short profile for every agent (who they are, what they do, how they work, what they never do without asking). Edit it, and add your own instructions that the agent always follows. |
+| **Access** | A slider for the whole team, and one per agent (or "same as the team"): **Supervised** can only look and you approve every change; **Cautious** does normal work and small scripts but asks before destructive steps or big changes; **Autonomous** asks only before destructive steps. |
 | **Plain English** | Agents report back in plain, simple English. Technical details stay folded away unless you open them. |
 | **Skills** | Agents keep playbooks in `~/.lighthouse/workspaces/role-<id>/skills/*.md`. They read them before a task and create or improve them afterwards. |
 | **Handover** | Agents keep a handover note per task. If Claude hits its usage limit or loses its sign-in, Codex picks up from the note (and the other way round). Short hiccups are retried automatically. |
 | **Review** | Agents marked "reviewed" work on their own git branch. A teammate checks the work and sends it back if needed (up to two rounds), then you choose whether to add it to the main version. |
-| **Approvals** | In **safe** mode an agent can read anything and edit files in its folder, but asks before running commands that change things. Approving lets its next turn run with full access. |
+| **Approvals** | When an agent asks, approving lets its next turn do what it asked. Cautious and Autonomous are guided by the agent's instructions; Supervised is also enforced by the AI tool itself (read-only until you approve). |
 | **Budgets** | Claude Code reports an estimated cost per run (what it would cost on the API; you pay your subscription). When an agent reaches its monthly budget, new tasks wait for your OK. |
 
 ## Commands

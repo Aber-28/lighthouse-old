@@ -222,3 +222,23 @@ button.icon { position: relative; }
 .dot { position: absolute; top: 5px; right: 5px; width: 9px; height: 9px; border-radius: 50%; background: var(--hot); border: 2px solid var(--panel); }
 #update h3 { margin: 0 0 6px; font-size: 1.25rem; }
 #update ul { margin: 6px 0 10px; padding-left: 18px; }
+.name-options { display: flex; flex-direction: column; gap: 5px; margin-top: -4px; }
+.name-pick[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.dialog-title { margin: 0 0 8px; font-size: 1.3rem; }
+.tabs { display: flex; gap: 2px; border-bottom: var(--border) solid var(--line); margin-bottom: 12px; }
+.tabs button { background: none; border: 0; border-bottom: 3px solid transparent; padding: 6px 12px; cursor: pointer; color: var(--muted); font-weight: 600; }
+.tabs button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); }
+.skill-list { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow: auto; }
+.skill-row { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); }
+.skill-row .grow { min-width: 0; }
+.skill-row .about { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[data-pane] h4 { margin: 6px 0 0; font-size: .82rem; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; font-family: var(--font); }
+.access { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border: var(--border) solid var(--line); border-radius: var(--radius); background: var(--bg); }
+.access input[type=range] { width: 100%; accent-color: var(--accent); margin: 4px 0 0; }
+.access-stops { display: flex; justify-content: space-between; font-size: .85rem; color: var(--muted); font-weight: 600; }
+.access p { margin: 2px 0 0; }
+.team-access { margin-bottom: 12px; gap: 3px; }
+.team-access input[type=range] { width: 100%; accent-color: var(--accent); margin: 2px 0 0; }
+.team-access .access-stops { font-size: .75rem; }
+.team-access p { margin: 2px 0 0; }
+.access input[type=range]:disabled { opacity: .45; }

@@ -55,6 +55,8 @@ MIGRATIONS = [
     ("tasks", "branch", "TEXT NOT NULL DEFAULT ''"),
     ("tasks", "rounds", "INTEGER NOT NULL DEFAULT 0"),      # review rounds so far
     ("tasks", "provider_used", "TEXT NOT NULL DEFAULT ''"),
+    ("roles", "profile", "TEXT NOT NULL DEFAULT ''"),       # written by the AI: who this agent is
+    ("roles", "extra", "TEXT NOT NULL DEFAULT ''"),         # your own additions, always followed
 ]
 
 DEFAULT_ROLES = [
@@ -67,7 +69,7 @@ DEFAULT_ROLES = [
 
 TASK_FIELDS = ("title", "details", "role_id", "status", "question", "answer", "output", "session", "cost",
                "tokens", "allow_over", "parent_id", "kind", "payload", "branch", "rounds", "provider_used")
-ROLE_FIELDS = ("name", "title", "job", "provider", "model", "access", "budget", "is_lead", "review")
+ROLE_FIELDS = ("name", "title", "job", "provider", "model", "access", "budget", "is_lead", "review", "profile", "extra")
 
 
 class Store:
@@ -82,10 +84,12 @@ class Store:
                 if col not in cols:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
             self.db.execute("UPDATE roles SET title=name WHERE title=''")
+            self.db.execute("UPDATE roles SET access='cautious' WHERE access='safe'")
+            self.db.execute("UPDATE roles SET access='autonomous' WHERE access='full'")
             if not self.db.execute("SELECT 1 FROM roles LIMIT 1").fetchone():
                 for title, job, provider, lead, review in DEFAULT_ROLES:
-                    self.db.execute("INSERT INTO roles(name, title, job, provider, is_lead, review, created) "
-                                    "VALUES (?,?,?,?,?,?,?)", (title, title, job, provider, lead, review, time.time()))
+                    self.db.execute("INSERT INTO roles(name, title, job, provider, is_lead, review, access, created) "
+                                    "VALUES (?,?,?,?,?,?,'inherit',?)", (title, title, job, provider, lead, review, time.time()))
             self.db.commit()
 
     def _all(self, sql, args=()):

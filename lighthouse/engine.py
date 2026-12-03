@@ -55,6 +55,42 @@ def parse_all(text):
     return clean, handoffs, hires, status
 
 
+# Three access levels, set per agent with a slider. Older versions used "full" and "safe".
+LEVELS = {"strict": "Supervised", "cautious": "Cautious", "autonomous": "Autonomous"}
+OLD_LEVELS = {"full": "autonomous", "safe": "cautious"}
+
+
+def level(role, team="cautious"):
+    """An agent's own level, or the team's when it follows the team ("inherit")."""
+    a = role["access"]
+    if a == "inherit":
+        a = team
+    return a if a in LEVELS else OLD_LEVELS.get(a, "cautious")
+
+
+def run_access(lvl):
+    """What the AI tool itself allows: Supervised agents can only look until you approve a step."""
+    return "readonly" if lvl == "strict" else "full"
+
+
+SAFETY = {
+    "autonomous": "You are AUTONOMOUS: get on with the work without asking. Stop and ask (status needs-you) only "
+                  "before something destructive or irreversible: deleting data or backups, wiping or formatting "
+                  "disks, dropping databases, removing services or users, or anything that could lose data.",
+    "cautious": "You are CAUTIOUS: go ahead with normal work on your own, including running a command or writing "
+                "and running a small script that does something small. Stop and ask (status needs-you) before "
+                "anything destructive or irreversible (deleting data, wiping disks, dropping databases) and before "
+                "any big change: installing or removing software, changing system, network or firewall settings, "
+                "restarting or reconfiguring services people rely on, changing many files at once, or anything "
+                "that costs money. Say in plain words what you want to do and why.",
+    "strict": "You are SUPERVISED: you may only look (read files, check status, search). Every action that is not "
+              "read-only needs the person's approval first, even small ones like writing a file or running a "
+              "command that changes something. Do all the looking you need, then stop and ask (status needs-you), "
+              "listing in plain words exactly what you want to do. When they approve, your next turn can do exactly "
+              "that, and nothing more.",
+}
+
+
 def classify(message):
     low = message.lower()
     if any(w in low for w in LIMIT_WORDS):
@@ -102,15 +138,69 @@ class Engine:
     # Naming
     def name_for(self, title, job, exclude_id=None):
         taken = [r["name"] for r in self.store.roles() if r["id"] != exclude_id]
-        return names.suggest(self.store.get("name_theme", "jobs"), self.store.get("name_custom", ""),
-                             title, job, taken)
+        return names.suggest(*self.name_choice(), title, job, taken)
+
+    def name_options(self, title, job, exclude_id=None, avoid=()):
+        taken = [r["name"] for r in self.store.roles() if r["id"] != exclude_id]
+        return names.suggest_many(*self.name_choice(), title, job, taken, avoid=avoid)
+
+    def team_access(self):
+        return self.store.get("access_default", "cautious")
+
+    def name_choice(self):
+        """(themes, custom themes) you picked. Older versions stored a single theme."""
+        s = self.store
+        themes = s.get("name_themes")
+        custom = s.get("name_customs")
+        if themes is None:
+            themes = [s.get("name_theme", "jobs")]
+            old = s.get("name_custom", "")
+            custom = [old] if old and "custom" in themes else []
+        return names.normalise(themes, custom or [])
 
     def rename_all(self):
-        """Give every role a name from the chosen theme (runs in the background)."""
+        """Give every role a name from the chosen themes, and a fresh profile to match (runs in the background)."""
         for r in self.store.roles():
             name = self.name_for(r["title"], r["job"], exclude_id=r["id"])
             if name and name != r["name"]:
                 self.store.save_role({"name": name}, r["id"])
+                self.write_profile(r["id"])
+        self.fill_profiles()
+
+    def write_profile(self, role_id):
+        r = self.store.role(role_id)
+        if r:
+            text = names.write_profile(r["name"], r["title"], r["job"], bool(r["is_lead"]), names.theme_hint(*self.name_choice()))
+            self.store.save_role({"profile": text}, role_id)
+
+    def fill_profiles(self):
+        """Write a profile for any agent that doesn't have one yet."""
+        for r in self.store.roles():
+            if not r["profile"].strip():
+                self.write_profile(r["id"])
+
+    def profile_later(self, role_id):
+        threading.Thread(target=self.write_profile, args=(role_id,), daemon=True).start()
+
+    # Skills you add or edit by hand
+    def skill_path(self, role, name):
+        base = slug(os.path.splitext(os.path.basename(str(name)))[0])[:60] or "skill"
+        return os.path.join(self.workspace(role), "skills", base + ".md")
+
+    def save_skill(self, role, name, content, old=None):
+        path = self.skill_path(role, name)
+        if old:
+            old_path = self.skill_path(role, old)
+            if old_path != path and os.path.exists(old_path):
+                os.remove(old_path)
+        with open(path, "w") as f:
+            f.write(content.strip() + "\n")
+        return os.path.basename(path)
+
+    def delete_skill(self, role, name):
+        path = self.skill_path(role, name)
+        if os.path.exists(path):
+            os.remove(path)
 
     # Loop
     def start(self):
@@ -199,7 +289,8 @@ class Engine:
 
         # Safe roles can't run commands that change things. When you approve a request,
         # that one follow-up turn runs with full access so the agent can do what you approved.
-        access = role["access"]
+        lvl = level(role, self.team_access())
+        access = run_access(lvl)
         if access != "full" and task["answer"].startswith("Approved"):
             access = "full"
             self.store.log(tid, "access", "You approved, so this turn runs with full access")
@@ -298,12 +389,13 @@ class Engine:
 
     def hire(self, task):
         p = task["payload"]
-        theme = self.store.get("name_theme", "jobs")
+        theme = names.theme_hint(*self.name_choice())
         taken = [r["name"] for r in self.store.roles()]
-        name = p.get("name") if theme != "jobs" and p.get("name") and p["name"].lower() not in {t.lower() for t in taken} \
+        name = p.get("name") if theme and p.get("name") and p["name"].lower() not in {t.lower() for t in taken} \
             else self.name_for(p["title"], p["job"])
         rid = self.store.save_role({"name": name, "title": p["title"], "job": p["job"], "provider": p["provider"],
                                     "review": 1 if re.search(r"develop|engineer|code|program|script", p["title"] + p["job"], re.I) else 0})
+        self.write_profile(rid)
         self.store.update_task(task["id"], status="done", question="", output=f"Hired {name} as {p['title']}.")
         self.store.log(task["id"], "done", f"Hired {name} as {p['title']}")
         lead = self.store.role(p.get("from_role")) or self.store.lead()
@@ -402,14 +494,10 @@ or, if it needs fixing, {{"state": "done", "verdict": "changes", "notes": "exact
                     "Don't redo finished steps.\n" if switched else "")
         if os.path.exists(os.path.join(self.workspace(role), note)) and not switched:
             takeover = f"\nThere is a handover note from earlier work on this task: read ./{note} first.\n"
-        safety = ("You are in safe mode: you can read anything and edit files in this folder, but commands that "
-                  "change things are blocked. When you need one, or anything risky or irreversible, stop and ask "
-                  "(status needs-you), saying in plain words what you want to do. If the person approves, your "
-                  "next turn can do it." if role["access"] != "full" else
-                  "You have full access. Still stop and ask (status needs-you) before anything irreversible.")
+        safety = SAFETY[level(role, self.team_access())]
         lead = ""
         if role["is_lead"]:
-            theme = names.theme_hint(self.store.get("name_theme", "jobs"), self.store.get("name_custom", ""))
+            theme = names.theme_hint(*self.name_choice())
             lead = f"""
 # You are the Lead
 - Turn the person's goal into a short plan and hand each part to the teammate who fits best (lighthouse-task
@@ -422,9 +510,11 @@ or, if it needs fixing, {{"state": "done", "verdict": "changes", "notes": "exact
 """
         git = (f"\n- Your work is on its own copy (git branch {branch}) in this folder. Lighthouse saves it and a "
                "teammate reviews it before it joins the main version. Don't switch branches.") if branch else ""
+        profile = f"\n# Your profile\n{role['profile'].strip()}\n" if role["profile"].strip() else ""
+        extra = (f"\n# From the person (always follow this)\n{role['extra'].strip()}\n" if role["extra"].strip() else "")
         return f"""You are {role['name']}, the {role['title']} in a small AI team run by Lighthouse. Your job: {role['job']}.
 This folder is your own workspace and is kept between tasks.
-{takeover}
+{profile}{extra}{takeover}
 Teammates you can hand work to:
 {team}
 

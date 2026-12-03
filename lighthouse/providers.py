@@ -150,7 +150,7 @@ def run_claude(prompt, cwd, model="", access="safe", session="", on_event=None, 
         _signin_cache.pop("claude", None)
         raise ProviderError(f"Claude Code {st['text']}. " + SIGN_IN_HELP["claude"])
     args = [exe, "-p", "--output-format", "stream-json", "--verbose",
-            "--permission-mode", "bypassPermissions" if access == "full" else "acceptEdits"]
+            "--permission-mode", {"full": "bypassPermissions", "readonly": "plan"}.get(access, "acceptEdits")]
     if model:
         args += ["--model", model]
     if session:
@@ -211,7 +211,7 @@ def run_codex(prompt, cwd, model="", access="safe", session="", on_event=None, p
     if not st["ok"]:
         _signin_cache.pop("codex", None)  # check again next time, in case you just signed in
         raise ProviderError(f"Codex {st['text']}. " + SIGN_IN_HELP["codex"])
-    mode = "danger-full-access" if access == "full" else "workspace-write"
+    mode = {"full": "danger-full-access", "readonly": "read-only"}.get(access, "workspace-write")
     flags = ["--json", "--skip-git-repo-check"] + (["-m", model] if model else [])
     if session:  # `exec resume` does not take --sandbox, so set it as a config override instead
         args = [exe, *FORCE_CHATGPT, "-c", f'sandbox_mode="{mode}"', "exec", "resume", session, *flags, "-"]

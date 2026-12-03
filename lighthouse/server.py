@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import VERSION
 from .engine import Engine
-from .names import THEMES
+from .names import MAX_CUSTOM, THEMES, normalise
 from .providers import CLI_NAMES, SIGN_IN_HELP, signin
 from .store import Store
 from .tools import Tools
@@ -96,14 +96,18 @@ class App:
         s = self.store
         acc = s.get("account")
         return {"done": bool(s.get("setup_done", False)), "account": acc["username"] if acc else "",
-                "name_theme": s.get("name_theme", "jobs"), "name_custom": s.get("name_custom", ""),
-                "theme": s.get("theme", "harbour"), "themes": THEMES, "lan": self.lan}
+                "name_themes": self.engine.name_choice()[0], "name_customs": self.engine.name_choice()[1],
+                "max_custom": MAX_CUSTOM,
+                "theme": s.get("theme", "harbour"), "themes": THEMES, "lan": self.lan,
+                "access_default": s.get("access_default", "cautious")}
 
     def state(self):
         roles = self.store.roles()
         busy = {tid: rid for rid, tid in self.engine.busy.items()}
         skills = []
         for r in roles:
+            r["has_profile"] = bool(r.pop("profile", "").strip())
+            r.pop("extra", None)
             r["spent"] = round(self.store.spent_this_month(r["id"]), 4)
             r["working_on"] = self.engine.busy.get(r["id"])
             own = self.engine.skills(r)
@@ -211,6 +215,13 @@ def make_handler(app):
                     return self._send(404, {"error": "No such task"})
                 task["log"] = app.store.task_log(task["id"])
                 return self._send(200, task)
+            m = re.fullmatch(r"/api/roles/(\d+)", url.path)
+            if m:
+                role = app.store.role(int(m.group(1)))
+                if not role:
+                    return self._send(404, {"error": "No such agent"})
+                role["skill_list"] = app.engine.skills(role)
+                return self._send(200, role)
             if url.path == "/api/skill":
                 role = app.store.role(int(q.get("role", ["0"])[0]))
                 name = os.path.basename(q.get("name", [""])[0])
@@ -287,18 +298,21 @@ def make_handler(app):
                 s.drop_session(self._cookie("lh_session"))
                 return self._send(200, {"ok": True}, extra={"Set-Cookie": "lh_session=; Path=/; Max-Age=0"})
             if path == "/api/settings":
-                ids = {t["id"] for t in THEMES}
-                if body.get("name_theme") in ids:
-                    changed = body["name_theme"] != s.get("name_theme", "jobs") or \
-                        str(body.get("name_custom", "")) != s.get("name_custom", "")
-                    s.set("name_theme", body["name_theme"])
-                    s.set("name_custom", str(body.get("name_custom", ""))[:80])
-                    if changed and body.get("rename"):
+                if "name_themes" in body or "name_customs" in body:
+                    before = e.name_choice()
+                    themes, custom = normalise(body.get("name_themes", before[0]), body.get("name_customs", before[1]))
+                    s.set("name_themes", themes)
+                    s.set("name_customs", custom)
+                    if body.get("rename") and (themes, custom) != before or body.get("rename") == "always":
                         threading.Thread(target=e.rename_all, daemon=True).start()
+                if body.get("access_default") in ("autonomous", "cautious", "strict"):
+                    s.set("access_default", body["access_default"])
                 if re.fullmatch(r"[a-z]{3,20}", str(body.get("theme", ""))):
                     s.set("theme", body["theme"])
                 if "done" in body:
                     s.set("setup_done", bool(body["done"]))
+                    if body["done"] and body.get("rename") != "always":
+                        threading.Thread(target=e.fill_profiles, daemon=True).start()
                 return self._send(200, {"ok": True})
             if path == "/api/setup/team":
                 if body.get("mode") == "lead":
@@ -308,8 +322,9 @@ def make_handler(app):
                 return self._send(200, {"ok": True})
             if path == "/api/suggest-name":
                 title = str(body.get("title", "")).strip()[:40] or "Assistant"
-                return self._send(200, {"name": e.name_for(title, str(body.get("job", ""))[:300],
-                                                           exclude_id=body.get("id"))})
+                avoid = [str(x)[:40] for x in body.get("avoid", [])][:40]
+                return self._send(200, {"names": e.name_options(title, str(body.get("job", ""))[:300],
+                                                                exclude_id=body.get("id"), avoid=avoid)})
             if path == "/api/roles":
                 err = check_role(body)
                 if err:
@@ -320,7 +335,36 @@ def make_handler(app):
                 other = s.role_by_name(body["name"])
                 if other and other["id"] != rid and other["name"].lower() == body["name"].lower():
                     return self._send(400, {"error": "Another agent already has that name."})
-                return self._send(200, {"id": s.save_role(body, rid)})
+                before = s.role(rid) if rid else None
+                new_id = s.save_role(body, rid)
+                if before and before["name"] != body["name"] and before["profile"]:
+                    # keep the profile, with the new name in it
+                    s.save_role({"profile": before["profile"].replace(before["name"], body["name"])}, rid)
+                if not rid or "profile" not in body and not s.role(new_id)["profile"]:
+                    e.profile_later(new_id)
+                return self._send(200, {"id": new_id})
+            m = re.fullmatch(r"/api/roles/(\d+)/(profile|skill|skill-delete)", path)
+            if m:
+                role = s.role(int(m.group(1)))
+                if not role:
+                    return self._send(404, {"error": "No such agent"})
+                what = m.group(2)
+                if what == "profile":
+                    if body.get("rewrite"):
+                        e.write_profile(role["id"])
+                    else:
+                        s.save_role({k: str(body[k])[:8000] for k in ("profile", "extra") if k in body}, role["id"])
+                    r = s.role(role["id"])
+                    return self._send(200, {"profile": r["profile"], "extra": r["extra"]})
+                if what == "skill":
+                    name, content = str(body.get("name", "")).strip(), str(body.get("content", ""))
+                    if not name or not content.strip():
+                        return self._send(400, {"error": "Give the skill a name and write what to do."})
+                    if len(content) > 50000:
+                        return self._send(400, {"error": "That skill is too long."})
+                    return self._send(200, {"name": e.save_skill(role, name, content, body.get("old"))})
+                e.delete_skill(role, str(body.get("name", "")))
+                return self._send(200, {"ok": True})
             m = re.fullmatch(r"/api/roles/(\d+)/delete", path)
             if m:
                 rid = int(m.group(1))
@@ -367,8 +411,9 @@ def check_role(b):
     b.pop("is_lead", None)
     if b.get("provider", "claude") not in CLI_NAMES:
         return "The AI must be claude or codex."
-    if b.get("access", "safe") not in ("safe", "full"):
-        return "Access must be safe or full."
+    b["access"] = {"full": "autonomous", "safe": "cautious"}.get(b.get("access"), b.get("access") or "inherit")
+    if b["access"] not in ("inherit", "autonomous", "cautious", "strict"):
+        return "Access must be inherit, autonomous, cautious or strict."
     try:
         b["budget"] = max(0.0, float(b.get("budget") or 0))
     except ValueError:
