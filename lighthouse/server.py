@@ -112,10 +112,11 @@ class App:
                 "access_default": s.get("access_default", "cautious"),
                 "max_attempts": s.get("max_attempts", 3), "task_minutes": s.get("task_minutes", 30),
                 "rollback": s.get("rollback_note", ""),
-                "meeting_on": s.get("meeting_on", True), "meeting_time": s.get("meeting_time", "08:30"),
+                "meeting_on": s.get("meeting_on", True), "phase_gate": s.get("phase_gate", True),
+                "auto_merge_projects": s.get("auto_merge_projects", True), "meeting_time": s.get("meeting_time", "08:30"),
                 "briefing": self.engine.latest_briefing(), "meeting_busy": getattr(self.engine, "_meeting_busy", False),
                 "meeting_error": s.get("meeting_error", ""),
-                "vault_locked": self.vault.locked}
+                "vault_locked": self.vault.locked, "vault_expiring": self.vault.expiring()}
 
     def check_usage(self, cli):
         """Runs a tiny request so the AI reports its current limits (uses a sliver of the quota)."""
@@ -201,15 +202,21 @@ def make_handler(app):
             return self.client_address[0] in ("127.0.0.1", "::1") and host in ("127.0.0.1", "localhost", "::1")
 
         def _allowed(self):
-            """This computer itself: always (with its own address, which stops DNS-rebinding tricks).
-            Other devices: a signed-in session, or the access code before an account exists."""
-            if self._local():
-                return True
-            if not app.lan:
+            """Every request needs to be signed in, even from this computer: AI agents run here too, and they must
+            not be able to use Lighthouse's own controls (approve their own work, open the vault).
+            Signed in means: a session cookie (username and password, or the access-code link), or the access code
+            as a Bearer token (the lighthouse command uses that). Before an account exists, this computer itself
+            is let in so the setup wizard can run."""
+            if not app.lan and not self._local():
                 return False
             if app.store.session_ok(self._cookie("lh_session")):
                 return True
-            return hmac.compare_digest(self._cookie("lighthouse"), app.token)
+            auth = self.headers.get("Authorization") or ""
+            if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), app.token):
+                return True
+            if self._local() and not app.store.get("account"):
+                return True
+            return bool(app.lan and self._cookie("lighthouse")) and hmac.compare_digest(self._cookie("lighthouse"), app.token)
 
         def _page(self, code, body):
             html = PAGE.format(theme=app.store.get("theme", "harbour"), body=body)
@@ -229,15 +236,16 @@ def make_handler(app):
         def do_GET(self):
             url = urlparse(self.path)
             q = parse_qs(url.query)
-            if app.lan and q.get("token") and hmac.compare_digest(q["token"][0], app.token):
+            if (app.lan or self._local()) and q.get("token") and hmac.compare_digest(q["token"][0], app.token):
                 # The access code works until an account exists, and afterwards as a way back in.
                 return self._send(302, b"", "text/plain", {"Location": "/", "Set-Cookie": self._new_session()})
             if not self._allowed():
                 if url.path in ("/favicon.svg", "/style.css") or url.path.startswith("/fonts/"):
                     return self._static(url.path)
-                if url.path.startswith("/api/") or not app.lan:
-                    return self._send(403, {"error": "Sign in first"} if app.lan else
-                                      b"Lighthouse only accepts this computer's own address.", "application/json" if app.lan else "text/plain")
+                if url.path.startswith("/api/"):
+                    return self._send(403, {"error": "Sign in first"})
+                if not app.lan and not self._local():
+                    return self._send(403, b"Lighthouse only accepts this computer's own address.", "text/plain")
                 if app.store.get("account"):
                     return self._page(200, LOGIN_FORM.format(error=""))
                 err = '<p class="error">That code is not right.</p>' if q.get("token") else ""
@@ -248,6 +256,10 @@ def make_handler(app):
                 st = app.state()
                 st["setup"]["local"] = self._local()
                 return self._send(200, st)
+            m = re.fullmatch(r"/api/projects/(\d+)", url.path)
+            if m:
+                view = app.engine.project_view(int(m.group(1)))
+                return self._send(200, view) if view else self._send(404, {"error": "No such project"})
             m = re.fullmatch(r"/api/tasks/(\d+)", url.path)
             if m:
                 task = app.store.task(int(m.group(1)))
@@ -335,8 +347,17 @@ def make_handler(app):
             return self._page(401, LOGIN_FORM.format(error='<p class="error">Wrong username or password.</p>'))
 
         def do_POST(self):
-            if urlparse(self.path).path == "/login" and app.lan:
+            if urlparse(self.path).path == "/login" and (app.lan or self._local()):
                 return self._login()
+            if urlparse(self.path).path == "/api/keeper":   # lh-keeper, from inside an agent's run on this computer
+                if self.client_address[0] not in ("127.0.0.1", "::1"):
+                    return self._send(403, {"error": "Not allowed"})
+                try:
+                    body = self._body()
+                except ValueError:
+                    return self._send(400, {"error": "Bad request"})
+                code, res = app.engine.keeper.handle(self.headers.get("X-Keeper-Ticket", ""), body)
+                return self._send(code, res)
             # A custom header cannot be sent cross-site without permission, so other websites can't post here.
             if not self._allowed() or self.headers.get("X-Lighthouse") != "1":
                 return self._send(403, {"error": "Not allowed"})
@@ -359,8 +380,7 @@ def make_handler(app):
                     return self._send(400, {"error": "Use at least 8 characters for the password."})
                 s.set("account", {"username": user, **hash_password(pw)})
                 s.drop_session()  # sign out everywhere else
-                extra = {} if self._local() else {"Set-Cookie": self._new_session()}
-                return self._send(200, {"ok": True}, extra=extra)
+                return self._send(200, {"ok": True}, extra={"Set-Cookie": self._new_session()})
             m = re.fullmatch(r"/api/usage/(claude|codex)", path)
             if m:
                 app.check_usage(m.group(1))
@@ -372,7 +392,9 @@ def make_handler(app):
                 try:
                     if what == "secret":
                         sid = v.save_secret(body.get("name", ""), body.get("value") or None, body.get("username", ""),
-                                            body.get("note", ""), body.get("id") or None)
+                                            body.get("note", ""), body.get("id") or None, kind=str(body.get("type") or "password"),
+                                            hosts=body.get("hosts") or [], expires=str(body.get("expires") or ""),
+                                            totp_text=None if body.get("totp") is None else str(body["totp"]))
                         return self._send(200, {"id": sid})
                     if what == "delete":
                         v.delete_secret(str(body.get("id", "")))
@@ -423,6 +445,9 @@ def make_handler(app):
                             s.set(key, max(lo, min(hi, int(body[key]))))
                         except (TypeError, ValueError):
                             return self._send(400, {"error": "Use a whole number."})
+                for key in ("phase_gate", "auto_merge_projects"):
+                    if key in body:
+                        s.set(key, bool(body[key]))
                 if "meeting_on" in body:
                     s.set("meeting_on", bool(body["meeting_on"]))
                 if "meeting_time" in body:
@@ -561,10 +586,50 @@ def make_handler(app):
                 role = role or s.lead()
                 if not title or not role:
                     return self._send(400, {"error": "Give it a title. There must be at least one agent."})
-                tid = s.add_task(title[:200], str(body.get("details", ""))[:20000], role["id"],
-                                 kind="project" if project else "work")
+                parent = None
+                if body.get("project_id"):   # a task added to a project (for example one in Maintenance)
+                    proj = s.task(int(body["project_id"] or 0))
+                    if not proj or proj["kind"] != "project" or proj["status"] in ("closed", "cancelled"):
+                        return self._send(400, {"error": "That project is closed."})
+                    parent = proj["id"]
+                tid = s.add_task(title[:200], str(body.get("details", ""))[:20000], role["id"], parent_id=parent,
+                                 kind="project" if project else "work",
+                                 payload={"stage": "scoping"} if project else {"project": parent} if parent else {})
                 s.log(tid, "you", "Created")
+                if parent:
+                    s.log(parent, "handoff", f"You added \"{title[:200]}\" for {role['name']} (task #{tid})")
                 return self._send(200, {"id": tid})
+            m = re.fullmatch(r"/api/projects/(\d+)/(takeover|resume|change|cancel|close|maintenance)", path)
+            if m:
+                pid, action = int(m.group(1)), m.group(2)
+                proj = s.task(pid)
+                if not proj or proj["kind"] != "project":
+                    return self._send(404, {"error": "No such project"})
+                if action == "takeover":
+                    ok = e.takeover(pid, str(body.get("reason", ""))[:1000])
+                elif action == "resume":
+                    ok = e.resume(pid)
+                elif action == "change":
+                    note = str(body.get("note", "")).strip()[:4000]
+                    title = body.get("title")
+                    details = body.get("details")
+                    if not note and title is None and details is None:
+                        return self._send(400, {"error": "Write the new directions, or change the description."})
+                    ok = e.change_project(pid, note, None if title is None else str(title)[:200],
+                                          None if details is None else str(details)[:20000])
+                elif action == "cancel":
+                    ok = e.cancel_project(pid, str(body.get("reason", "")).strip()[:500] or "You cancelled it.")
+                else:
+                    ok = e.set_project_state(pid, "closed" if action == "close" else "maintenance")
+                return self._send(200 if ok else 400, {"ok": ok, **({} if ok else {"error": "That can't be done right now."})})
+            m = re.fullmatch(r"/api/tasks/(\d+)/(chat|change)", path)
+            if m:
+                tid, action = int(m.group(1)), m.group(2)
+                if action == "chat":
+                    ok = e.chat(tid, str(body.get("text", "")))
+                else:
+                    ok = e.change_task(tid, str(body.get("title", "")), str(body.get("details", ""))[:20000])
+                return self._send(200 if ok else 400, {"ok": ok, **({} if ok else {"error": "That can't be done for this task."})})
             m = re.fullmatch(r"/api/tools/(claude|codex)/(install|login|code|cancel)", path)
             if m:
                 cli, action = m.groups()
@@ -578,8 +643,11 @@ def make_handler(app):
                 if not s.task(tid):
                     return self._send(404, {"error": "No such task"})
                 if action == "answer":
-                    ok = e.answer(tid, bool(body.get("approve")), str(body.get("note", ""))[:5000],
-                                  choice=str(body.get("choice", ""))[:20])
+                    try:
+                        ok = e.answer(tid, bool(body.get("approve")), str(body.get("note", ""))[:5000],
+                                      choice=str(body.get("choice", ""))[:20])
+                    except ValueError as err:
+                        return self._send(400, {"error": str(err)})
                     return self._send(200 if ok else 400, {"ok": ok})
                 (e.cancel if action == "cancel" else e.retry)(tid)
                 return self._send(200, {"ok": True})
@@ -623,6 +691,7 @@ def serve(port=7788, lan=False):
     host = "0.0.0.0" if lan else "127.0.0.1"
     httpd = ThreadingHTTPServer((host, port), make_handler(app))
     httpd.daemon_threads = True
+    app.engine.keeper.url = f"http://127.0.0.1:{port}/api/keeper"
     print(f"Lighthouse {VERSION} is running: http://127.0.0.1:{port}", flush=True)
     if lan:
         print(f"From other devices: http://{lan_ip()}:{port}", flush=True)

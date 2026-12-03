@@ -67,6 +67,10 @@ const LOOKS = [
 let state = { roles: [], tasks: [], skills: [], providers: {}, setup: { done: true, themes: [] } };
 let lastJson = '';
 let openDetail = null;
+let openProject = null;                      // the project page that's open
+let projUi = { tab: 'plan', form: null };     // which tab and which form is showing on it
+let taskUi = { change: null };               // the task being changed
+let taskProject = null;                      // "Add a task" to this project
 let bootVersion = null;
 
 async function api(path, body) {
@@ -88,6 +92,7 @@ async function refresh() {
       draw();
     }
     if (openDetail) showDetail(openDetail, true);
+    if (openProject) showProject(openProject, true);
   } catch (e) { if (!(e instanceof TypeError && /fetch/i.test(e.message))) console.error(e); }
 }
 
@@ -107,15 +112,77 @@ const roleById = (id) => state.roles.find((r) => r.id === id);
 const roleName = (id) => (roleById(id) || {}).name || 'Nobody';
 const avatarImg = (r, cls = '') => r ? `<img class="avatar ${cls}" src="/avatars/${r.id}?v=${r.avatar_v || 0}" alt="" loading="lazy">` : '';
 
-// Turns an agent's reply into plain text: anything technical (code blocks) goes behind "Technical details".
+// A small, safe Markdown renderer for everything agents write: paragraphs, headings, **bold**, *italic*, `code`,
+// links (http and https only), bullet and numbered lists (one level of nesting) and tables. Everything is escaped
+// first, so nothing an agent writes can become live HTML.
+function inline(s) {
+  const codes = [];
+  let h = esc(s).replace(/`([^`]+)`/g, (_, c) => `\u0000${codes.push(c) - 1}\u0000`);
+  h = h.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, t, u) => `<a href="${u}" target="_blank" rel="noopener noreferrer">${t}</a>`)
+    .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/__([^_]+)__/g, '<b>$1</b>')
+    .replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?!\*)/g, '$1<i>$2</i>').replace(/(^|[^\w])_([^_\s][^_]*?)_(?!\w)/g, '$1<i>$2</i>');
+  return h.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[i]}</code>`);
+}
+function md(text) {
+  const lines = String(text || '').replace(/\r/g, '').split('\n');
+  const out = [];
+  let para = [];
+  const flush = () => { if (para.length) out.push(`<p>${para.map(inline).join('<br>')}</p>`); para = []; };
+  const cells = (l) => l.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+  const item = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (!l.trim()) { flush(); continue; }
+    let m;
+    if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { flush(); out.push(`<h${Math.min(6, m[1].length + 3)} class="md-h">${inline(m[2])}</h${Math.min(6, m[1].length + 3)}>`); continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(l)) { flush(); out.push('<hr>'); continue; }
+    if (/^\s*\|.*\|\s*$/.test(l) && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1] || '')) {
+      flush();
+      const head = cells(l); i += 2;
+      const rows = [];
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(cells(lines[i++]));
+      i--;
+      out.push(`<div class="md-table"><table><thead><tr>${head.map((c) => `<th>${inline(c)}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${inline(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`);
+      continue;
+    }
+    if ((m = l.match(/^>\s?(.*)$/))) { flush(); out.push(`<blockquote>${inline(m[1])}</blockquote>`); continue; }
+    if ((m = l.match(item))) {
+      flush();
+      const list = (indent) => {
+        const ordered = /\d/.test(lines[i].match(item)[2]);
+        let html = ordered ? '<ol>' : '<ul>';
+        while (i < lines.length) {
+          const mm = lines[i].match(item);
+          if (!mm) {   // a wrapped line belongs to the item above
+            if (lines[i].trim() && /^\s{2,}/.test(lines[i])) { html = html.replace(/<\/li>$/, ` ${inline(lines[i].trim())}</li>`); i++; continue; }
+            break;
+          }
+          const ind = mm[1].length;
+          if (ind < indent) break;
+          if (ind > indent) { html = html.replace(/<\/li>$/, list(ind) + '</li>'); continue; }
+          html += `<li>${inline(mm[3])}</li>`; i++;
+        }
+        return html + (ordered ? '</ol>' : '</ul>');
+      };
+      out.push(list(m[1].length)); i--;
+      continue;
+    }
+    para.push(l.trim());
+  }
+  flush();
+  return out.join('');
+}
+
+// An agent's reply, formatted. Anything technical (code blocks) goes behind "Technical details".
 function plain(text) {
   const parts = String(text || '').split(/```[\w-]*\n?([\s\S]*?)```/g);
-  let html = '', tech = '';
-  parts.forEach((p, i) => { if (i % 2) tech += p.trim() + '\n\n'; else html += esc(p); });
-  html = `<div class="result">${html.trim() || '<span class="muted">No summary.</span>'}</div>`;
+  let prose = '', tech = '';
+  parts.forEach((p, i) => { if (i % 2) tech += p.trim() + '\n\n'; else prose += p + '\n'; });
+  let html = `<div class="result md">${md(prose.trim()) || '<span class="muted">No summary.</span>'}</div>`;
   if (tech.trim()) html += `<details><summary class="small muted">Technical details</summary><pre>${esc(tech.trim())}</pre></details>`;
   return html;
 }
+const mdBox = (text, cls = 'result') => `<div class="${cls} md">${md(text)}</div>`;
 
 // Usage meters: how much of the subscription's 5-hour session and weekly limit is used.
 function when(ts) {
@@ -170,18 +237,56 @@ function projectOf(t) {
   for (let cur = t, n = 0; cur && n < 30; cur = byId.get(cur.parent_id), n++) if (cur.kind === 'project' && cur !== t) return cur;
   return null;
 }
+const STATUS = { queued: 'Queued', running: 'Working', review: 'In review', needs_you: 'Needs you', done: 'Done', failed: 'Stopped',
+  active: 'In progress', waiting: 'Waiting', held: 'On hold', paused: 'Paused', maintenance: 'Maintenance', closed: 'Closed', cancelled: 'Cancelled' };
+const STAGE = { scoping: 'Planning', gathering: 'Planning with the team', merging: 'Writing the plan', approval: 'Plan ready for you',
+  starting: 'Starting', running: 'Running', gate: 'Phase done: start the next?', problem: 'A step stopped', wrapup: 'All done: your call',
+  maintenance: 'Maintenance', closed: 'Closed', cancelled: 'Cancelled' };
+const planSteps = (plan) => (plan?.phases || []).flatMap((ph) => ph.steps || []);
+function projectLabel(p) {
+  const pl = p.payload || {};
+  if (p.status === 'paused') return 'Paused: you took over';
+  if (!pl.stage) return STATUS[p.status] || p.status;
+  if (pl.stage === 'running' && pl.plan) return `Phase ${Math.min((pl.phase || 0) + 1, pl.plan.phases.length)} of ${pl.plan.phases.length}: ${pl.plan.phases[Math.min(pl.phase || 0, pl.plan.phases.length - 1)].name}`;
+  if (['scoping', 'merging'].includes(pl.stage) && p.status === 'needs_you') return 'The Lead has a question';
+  return STAGE[pl.stage] || pl.stage;
+}
 function drawProjects() {
   projectOf.map = new Map(state.tasks.map((t) => [t.id, t]));
-  const kidsOf = (p) => state.tasks.filter((t) => t !== p && projectOf(t) === p);
-  const live = state.tasks.filter((t) => t.kind === 'project' && !['done', 'failed'].includes(t.status));
+  const byId = projectOf.map;
+  const live = state.tasks.filter((t) => t.kind === 'project' && !['done', 'failed', 'closed', 'cancelled'].includes(t.status));
   $('#projects-wrap').hidden = !live.length;
   $('#projects').innerHTML = live.map((p) => {
-    const kids = kidsOf(p), done = kids.filter((k) => k.status === 'done').length;
-    const pct = kids.length ? Math.round((done / kids.length) * 100) : 0;
-    const label = p.status === 'needs_you' ? 'Needs you' : kids.length ? `${done} of ${kids.length} tasks done` : 'Planning…';
-    return `<button class="card project" data-task="${p.id}"><div class="row between"><b>${esc(p.title)}</b><span class="small muted">${label}</span></div>
-      <div class="bar"><div style="width:${pct}%"></div></div></button>`;
+    const steps = planSteps(p.payload?.plan);
+    let done, total;
+    if (steps.length) { total = steps.length; done = steps.filter((st) => st.skipped || byId.get(st.task)?.status === 'done').length; }
+    else { const kids = state.tasks.filter((t) => t !== p && projectOf(t) === p); total = kids.length; done = kids.filter((k) => k.status === 'done').length; }
+    const pct = total ? Math.round((done / total) * 100) : 0;
+    const flag = p.status === 'needs_you' ? 'ask' : p.status === 'paused' ? 'paused' : '';
+    return `<button class="card project ${flag}" data-project="${p.id}"><div class="row between gap8"><b>${esc(p.title)}</b>
+        <span class="small ${flag ? 'flag' : 'muted'}">${esc(projectLabel(p))}</span></div>
+      <div class="bar"><div style="width:${pct}%"></div></div>${total ? `<span class="small muted">${done} of ${total} steps done</span>` : ''}</button>`;
   }).join('');
+}
+
+// Answers to a project's questions, used in "Needs you" and on the project page.
+const ASK_BUTTONS = {
+  plan: [['approve', 'Approve the plan', 'primary'], ['other', 'Ask for changes', 'ghost'], ['deny', 'Turn it down', 'ghost danger']],
+  gate: [['start', 'Start the next phase', 'primary'], ['other', 'Change the plan', 'ghost'], ['pause', 'Pause', 'ghost']],
+  problem: [['retry', 'Try the step again', 'primary'], ['skip', 'Skip it', 'ghost'], ['other', 'Tell the Lead', 'ghost']],
+  wrapup: [['maintenance', 'Keep in Maintenance', 'primary'], ['close', 'Close the project', 'ghost'], ['other', 'More work needed', 'ghost']],
+  lead_failed: [['retry', 'Ask again', 'primary'], ['other', 'Ask again with a note', 'ghost'], ['cancel', 'Cancel the project', 'ghost danger']],
+};
+function projectAsk(t, where) {
+  const ask = t.payload?.ask, buttons = ASK_BUTTONS[ask];
+  if (!buttons) return '';
+  return `<div class="card ask project-ask" data-ask="${t.id}">
+    ${where === 'panel' ? `<div class="small muted">Project · ${esc(t.title)}</div>` : ''}
+    <div class="question md">${md(t.question)}</div>
+    ${where === 'panel' && ask === 'plan' ? `<button class="link small" data-project="${t.id}">Read the whole plan</button>` : ''}
+    <textarea class="note" rows="2" data-note="${where}-${t.id}" placeholder="${ask === 'plan' ? 'What should change? (for Ask for changes)' : 'A note for the Lead (optional)'}" aria-label="Note"></textarea>
+    <div class="row gap6 wrap">${buttons.map(([c, label, cls]) => `<button class="${cls} ${c === buttons[0][0] ? 'grow' : ''}" data-pchoice="${c}" data-answer="${t.id}">${label}</button>`).join('')}</div>
+  </div>`;
 }
 
 const COLUMNS = [['queued', 'Queued'], ['running', 'Working'], ['needs_you', 'Needs you'], ['done', 'Done']];
@@ -226,16 +331,20 @@ function render() {
 
   drawProjects();
   $('#board').innerHTML = COLUMNS.map(([key, title]) => {
-    const match = (t) => key === 'done' ? ['done', 'failed'].includes(t.status) : key === 'running' ? ['running', 'review'].includes(t.status) : t.status === key && !(t.kind === 'project' && t.status === 'active');
+    const match = (t) => t.kind === 'project' && t.payload?.stage ? ['queued', 'running'].includes(t.status) && t.status === key
+      : key === 'done' ? ['done', 'failed'].includes(t.status) : key === 'running' ? ['running', 'review'].includes(t.status)
+      : key === 'queued' ? ['queued', 'waiting', 'held'].includes(t.status) : t.status === key && t.kind !== 'project';
     const tasks = state.tasks.filter(match).sort((a, b) => key === 'queued' ? a.id - b.id : b.updated - a.updated).slice(0, key === 'done' ? 25 : 100);
     return `<section class="column"><h3>${title} <span class="muted small">${tasks.length}</span></h3>
-      ${tasks.map((t) => `<button class="card task ${t.status}" data-task="${t.id}">
+      ${tasks.map((t) => `<button class="card task ${t.status}" ${t.kind === 'project' && t.payload?.stage ? `data-project="${t.id}"` : `data-task="${t.id}"`}>
         <div class="task-title">${esc(t.title)}</div>
         <div class="row wrap gap6">
           <span class="tag with-pic">${avatarImg(roleById(t.role_id), 'tiny')}${esc(roleName(t.role_id))}</span>
           ${KIND[t.kind] ? `<span class="tag kind">${KIND[t.kind]}</span>` : ''}
           ${projectOf(t) ? `<span class="tag kind" title="Part of this project">${esc(projectOf(t).title.slice(0, 24))}</span>` : ''}
           ${t.status === 'review' ? '<span class="tag kind">In review</span>' : ''}
+          ${t.status === 'waiting' ? '<span class="tag kind" title="Starts when the steps before it are done">Waiting</span>' : ''}
+          ${t.status === 'held' ? '<span class="tag warn" title="You took over the project">On hold</span>' : ''}
           ${t.status === 'failed' ? '<span class="tag bad">Stopped</span>' : ''}
           ${t.cost ? `<span class="mono small muted">${money(t.cost)}</span>` : ''}
           <span class="small muted">#${t.id}</span>
@@ -247,9 +356,10 @@ function render() {
   const focused = document.activeElement?.dataset?.note;
   const waiting = state.tasks.filter((t) => t.status === 'needs_you');
   $('#approvals').innerHTML = waiting.map((t) => {
+    if (t.kind === 'project' && t.payload?.ask) return projectAsk(t, 'panel');
     if (t.payload?.keeper) return `<div class="card ask keeper">
       <div class="small muted">#${t.id} · ${esc(t.title)}</div>
-      <div class="question">${esc(t.question)}</div>
+      <div class="question md">${md(t.question)}</div>
       ${t.payload.keeper.sid ? `<div class="row gap6 wrap"><button class="primary grow" data-choice="once" data-answer="${t.id}">Allow once</button>
         <button class="ghost grow" data-choice="always" data-answer="${t.id}">Always allow</button>
         <button class="ghost danger" data-choice="deny" data-answer="${t.id}">Deny</button></div>`
@@ -257,18 +367,21 @@ function render() {
         <button class="ghost danger" data-choice="deny" data-answer="${t.id}">Deny</button></div>`}</div>`;
     if (t.payload?.retry_ask) return `<div class="card ask">
       <div class="small muted">#${t.id} · ${esc(roleName(t.role_id))} · ${esc(t.title)}</div>
-      <div class="question">${esc(t.question)}</div>
+      <div class="question md">${md(t.question)}</div>
       <div class="row gap6 wrap"><button class="primary grow" data-choice="retry" data-answer="${t.id}">Try again</button>
         <button class="ghost grow" data-choice="stronger" data-answer="${t.id}">More capable model</button>
         <button class="ghost danger" data-choice="stop" data-answer="${t.id}">Stop</button></div></div>`;
     const [yes, no] = t.kind === 'hire' ? ['Hire', "Don't hire"] : t.payload?.merge ? ['Add it', 'Keep aside'] : ['Approve', 'Decline'];
     return `<div class="card ask">
       <div class="small muted">#${t.id} · ${esc(roleName(t.role_id))}${t.kind === 'hire' ? '' : ' · ' + esc(t.title)}</div>
-      <div class="question">${esc(t.question)}</div>
+      <div class="question md">${md(t.question)}</div>
       <input class="note" data-note="${t.id}" placeholder="Optional note" aria-label="Note for task ${t.id}">
       <div class="row gap8"><button class="primary grow" data-approve="${t.id}">${yes}</button><button class="ghost grow" data-decline="${t.id}">${no}</button></div>
     </div>`;
-  }).join('') || '<p class="muted small">Nothing is waiting for you.</p>';
+  }).join('') + (state.setup.vault_expiring || []).map(([name, days]) => `<div class="card ask keeper"><div class="small muted">Dungeon Keeper</div>
+      <div class="question">${days < 0 ? `"${esc(name)}" expired ${-days} day${days === -1 ? '' : 's'} ago.` : `"${esc(name)}" expires ${days === 0 ? 'today' : `in ${days} day${days === 1 ? '' : 's'}`}.`}</div>
+      <p class="small">Renew it where it came from, then put the new one in the vault (and update the date).</p><button class="ghost" data-open-vault>Open the vault</button></div>`).join('')
+    || '<p class="muted small">Nothing is waiting for you.</p>';
   document.querySelectorAll('[data-note]').forEach((n) => { if (notes[n.dataset.note]) n.value = notes[n.dataset.note]; if (n.dataset.note === focused) n.focus(); });
 
   drawBriefing();
@@ -295,43 +408,159 @@ async function showBriefings() {
     <div class="row end" style="margin-top:10px"><button class="primary" data-meet-now>Hold a meeting now</button></div>`;
   if (!$('#detail-dialog').open) $('#detail-dialog').showModal();
 }
-// The briefing is simple markdown: "## headings" and "- points".
-function briefingHtml(text) {
-  return '<div class="briefing">' + esc(text).split('\n').map((l) => l.startsWith('## ') ? `<h5>${l.slice(3)}</h5>` : l.startsWith('- ') ? `<p class="pt">• ${l.slice(2)}</p>` : l.trim() ? `<p>${l}</p>` : '').join('') + '</div>';
-}
+const briefingHtml = (text) => mdBox(text, 'briefing');
 
-// Task detail: the plain-English result first; the technical activity stays folded away.
+// Re-draws a box only when something changed, keeping what you were typing and which sections were open.
+function swapHtml(box, html) {
+  if (box.dataset.last === html) return;
+  const keep = {}; box.querySelectorAll('[data-keep]').forEach((n) => { keep[n.dataset.keep] = n.value; });
+  const focus = document.activeElement?.dataset?.keep;
+  const open = [...box.querySelectorAll('details')].map((d) => d.open);
+  const scroll = box.closest('dialog')?.scrollTop;
+  box.dataset.last = html; box.innerHTML = html;
+  box.querySelectorAll('[data-keep]').forEach((n) => { if (keep[n.dataset.keep] != null) n.value = keep[n.dataset.keep]; if (n.dataset.keep === focus) n.focus(); });
+  box.querySelectorAll('details').forEach((d, i) => { if (open[i]) d.open = true; });
+  if (scroll != null) box.closest('dialog').scrollTop = scroll;
+}
+const keepVal = (k) => document.querySelector(`[data-keep="${k}"]`)?.value ?? '';
+const nameOf = (who) => esc(who === 'you' ? 'You' : who);
+
+// Task detail: the plain-English result first, then the conversation; the technical activity stays folded away.
 async function showDetail(id, quiet) {
   let t;
   try { t = await api('/api/tasks/' + id); } catch (e) { if (!quiet) alert(e.message); return; }
-  openDetail = id;
-  const status = { queued: 'Queued', running: 'Working', review: 'In review', needs_you: 'Needs you', done: 'Done', failed: 'Stopped', active: 'In progress' }[t.status] || t.status;
+  openDetail = id; openProject = null;
+  const open = ['queued', 'running', 'needs_you', 'review', 'active', 'waiting', 'held'].includes(t.status);
+  const proj = t.payload?.project ? state.tasks.find((x) => x.id === t.payload.project) : null;
+  const chat = t.payload?.chat || [];
+  const canChat = t.kind === 'work' && !t.payload?.keeper && !t.payload?.merge && !t.payload?.retry_ask;
+  const changing = taskUi.change === t.id;
   const html = `<h3>${esc(t.title)}</h3>
-    <div class="row wrap gap8 small muted"><span class="tag">${esc(roleName(t.role_id))}</span><span>${status}</span><span>#${t.id}</span>
-      ${t.cost ? `<span class="mono">${money(t.cost)}</span>` : ''}${t.parent_id ? `<span>from #${t.parent_id}</span>` : ''}</div>
-    ${t.question && t.status === 'needs_you' ? `<h4>Question for you</h4><div class="result">${esc(t.question)}</div>` : ''}
+    <div class="row wrap gap8 small muted"><span class="tag with-pic">${avatarImg(roleById(t.role_id), 'tiny')}${esc(roleName(t.role_id))}</span><span>${STATUS[t.status] || t.status}</span><span>#${t.id}</span>
+      ${t.cost ? `<span class="mono">${money(t.cost)}</span>` : ''}${proj ? `<button class="link small" data-project="${proj.id}">Project: ${esc(proj.title)}</button>` : t.parent_id ? `<span>from #${t.parent_id}</span>` : ''}</div>
+    ${t.question && t.status === 'needs_you' ? `<h4>Question for you</h4>${mdBox(t.question)}` : ''}
+    ${t.status === 'held' ? '<p class="notice-inline small">On hold: you took over this project. It continues when you hand it back.</p>' : ''}
+    ${t.status === 'waiting' ? '<p class="notice-inline small">Waiting: it starts by itself when the steps before it are done.</p>' : ''}
     <h4>${t.status === 'failed' ? 'What happened' : 'Result'}</h4>${t.output ? plain(t.output) : `<p class="muted">${t.status === 'done' ? 'No summary.' : 'Not finished yet.'}</p>`}
-    ${t.details ? `<h4>What was asked</h4><div class="result">${esc(t.details)}</div>` : ''}
+    ${changing ? `<div class="form change-form"><h4>Change the task</h4>
+        <label>What needs doing? <input data-keep="ct-${t.id}" maxlength="200" value="${esc(t.title)}"></label>
+        <label>Details <textarea data-keep="cd-${t.id}" rows="5">${esc(t.details)}</textarea></label>
+        <p class="hint">${esc(roleName(t.role_id))} starts again from the top with this.${t.status === 'running' ? ' The current run stops.' : ''}</p>
+        <div class="row gap8 end"><button class="ghost" data-change-close>Never mind</button><button class="primary" data-change-save="${t.id}">Save and restart</button></div></div>`
+      : t.details ? `<h4>What was asked</h4>${mdBox(t.details)}` : ''}
+    ${canChat ? `<h4>Talk to ${esc(roleName(t.role_id))}</h4>
+      ${chat.length ? `<div class="chat">${chat.map((m) => `<div class="msg ${m.who === 'you' ? 'me' : ''}"><span class="small muted">${nameOf(m.who)} · ${ago(m.at)}</span>${mdBox(m.text, 'bubble')}</div>`).join('')}</div>` : ''}
+      ${t.payload?.chat_waiting ? `<p class="small muted">${esc(roleName(t.role_id))} reads your message when this turn ends.</p>` : ''}
+      <div class="row gap6 chat-send"><textarea class="note grow" rows="2" data-keep="chat-${t.id}" placeholder="Ask a question or give new directions" aria-label="Message"></textarea>
+        <button class="primary" data-chat-send="${t.id}">Send</button></div>` : ''}
     <details><summary class="small muted">Activity (technical)</summary><div class="log">${t.log.map((l) => `<div class="log-${l.kind}"><span class="muted mono">${new Date(l.ts * 1000).toLocaleTimeString()}</span> <b>${esc(l.kind)}</b> ${esc(l.text)}</div>`).join('')}</div></details>
     <div class="row gap8 end" style="margin-top:10px">
-      ${['queued', 'running', 'needs_you', 'review', 'active'].includes(t.status) ? `<button class="ghost danger" data-cancel="${t.id}">Cancel task</button>` : ''}
+      ${t.kind === 'work' && !changing ? `<button class="ghost" data-change-open="${t.id}">Change and restart</button>` : ''}
+      ${open ? `<button class="ghost danger" data-cancel="${t.id}">Cancel task</button>` : ''}
       ${['done', 'failed'].includes(t.status) && t.kind === 'work' ? `<button class="ghost" data-retry="${t.id}">Run again</button>` : ''}
     </div>`;
-  const box = $('#detail');
-  if (box.dataset.last !== html) {
-    const open = [...box.querySelectorAll('details')].map((d) => d.open);
-    box.dataset.last = html; box.innerHTML = html;
-    box.querySelectorAll('details').forEach((d, i) => { if (open[i]) d.open = true; });
-  }
+  swapHtml($('#detail'), html);
   if (!$('#detail-dialog').open) $('#detail-dialog').showModal();
 }
-$('#detail-dialog').addEventListener('close', () => { openDetail = null; $('#detail').dataset.last = ''; });
+
+// The project page: the plan, who's doing what, and what happened when. Plus taking over.
+async function showProject(id, quiet) {
+  let v;
+  try { v = await api('/api/projects/' + id); } catch (e) { if (!quiet) alert(e.message); return; }
+  openProject = id; openDetail = null;
+  const p = v.project, stage = v.stage, phases = v.plan?.phases || [];
+  const tasks = new Map(v.tasks.map((t) => [t.id, t]));
+  const row = state.tasks.find((t) => t.id === id) || { ...p, payload: { stage, ask: v.ask, plan: v.plan, phase: v.phase } };
+  const lead = roleById(p.role_id);
+  const finished = ['closed', 'cancelled', 'done', 'failed'].includes(p.status);
+  const canTake = !finished && !['paused', 'maintenance'].includes(p.status);
+  const f = projUi.form;
+  const dot = (st) => `<i class="dot-s s-${st.replace(/ /g, '-')}" title="${esc(STATUS[st] || st)}"></i>`;
+
+  const planTab = phases.length ? `${v.plan.summary ? mdBox(v.plan.summary) : ''}
+    ${v.hires.length ? `<p class="small">Approving also hires: ${v.hires.map((h) => `<b>${esc(h.title)}</b>${h.why ? ` (${esc(h.why)})` : ''}`).join(', ')}.</p>` : ''}
+    <ol class="phases">${phases.map((ph, i) => {
+      const states = ph.steps.map((st) => st.state);
+      const now = stage === 'running' && i === v.phase, done = states.every((x) => ['done', 'skipped'].includes(x));
+      return `<li class="phase ${now ? 'now' : ''} ${done ? 'done' : ''}"><div class="row between gap8"><b>Phase ${i + 1}: ${esc(ph.name)}</b><span class="small muted">${done ? 'Done' : now ? 'Now' : states.some((x) => x !== 'not started') ? 'Started' : 'Not started'}</span></div>
+        ${ph.goal ? `<p class="small muted">${esc(ph.goal)}</p>` : ''}
+        <ul class="steps">${ph.steps.map((st) => {
+          const owner = state.roles.find((r) => r.name === st.owner);
+          const t = st.task && tasks.get(st.task);
+          return `<li>${dot(st.state)}${t ? `<button class="link" data-task="${t.id}">${esc(st.title)}</button>` : `<span>${esc(st.title)}</span>`}
+            <span class="tag with-pic small">${avatarImg(owner, 'tiny')}${esc(st.owner)}</span>
+            <span class="small muted">${esc(st.state === 'not started' ? '' : STATUS[st.state] || st.state)}${st.after?.length ? ` · after ${st.after.map((a) => esc(planSteps(v.plan).find((x) => x.id === a)?.title || a)).join(', ')}` : ''}</span>
+            ${!t && st.details ? `<details><summary class="small muted">Instructions</summary>${mdBox(st.details)}</details>` : ''}</li>`;
+        }).join('')}</ul></li>`;
+    }).join('')}</ol>`
+    : `<p class="muted">${['scoping', 'gathering', 'merging'].includes(stage) ? `${esc(lead?.name || 'The Lead')} is working on the plan. Nothing starts until you approve it.` : 'No plan for this project.'}</p>`;
+
+  const people = new Map();
+  for (const t of v.tasks) { const k = t.role_id ?? 0; if (!people.has(k)) people.set(k, []); people.get(k).push(t); }
+  const lanesTab = people.size ? `<div class="lanes">${[...people].map(([rid, list]) => {
+    const r = roleById(rid);
+    return `<section class="lane"><h5 class="row gap6">${avatarImg(r, 'tiny')}${esc(r?.name || 'Nobody')}${r && r.name !== r.title ? `<span class="small muted">${esc(r.title)}</span>` : ''}</h5>
+      ${list.map((t) => `<button class="card task ${t.status}" data-task="${t.id}"><span>${dot(t.status)}${esc(t.title)}</span><span class="small muted">${STATUS[t.status] || t.status}${t.kind === 'planpart' ? ' · plan part' : ''}</span></button>`).join('')}</section>`;
+  }).join('')}</div>` : '<p class="muted">Nobody has work on this project yet.</p>';
+
+  const HIDE = new Set(['tool', 'text', 'access', 'model', 'self', 'output']);
+  const titleOf = (tid) => tid === p.id ? '' : (tasks.get(tid)?.title || '');
+  const timeTab = `<ol class="timeline">${v.timeline.filter((l) => !HIDE.has(l.kind)).slice(-150).reverse().map((l) => `<li class="tl-${l.kind}">
+      <span class="small muted mono">${new Date(l.ts * 1000).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })}</span>
+      <span>${titleOf(l.task_id) ? `<button class="link" data-task="${l.task_id}">${esc(titleOf(l.task_id))}</button>: ` : ''}${esc(l.text)}</span></li>`).join('')}</ol>`;
+
+  const pausedBox = p.status === 'paused' ? `<div class="card takeover">
+      <b>You've taken over.</b> Nothing in this project runs until you hand it back.${v.paused?.reason ? `<p class="small">Why: ${esc(v.paused.reason)}</p>` : ''}
+      ${f === 'directions' ? `<label class="small">New directions for ${esc(lead?.name || 'the Lead')} <textarea class="note" rows="3" data-keep="pdir-${id}" placeholder="What should change? The Lead revises the plan and you approve it again."></textarea></label>
+          <div class="row gap6 end"><button class="ghost" data-pform="">Back</button><button class="primary" data-pact="change">Send to the Lead</button></div>`
+      : f === 'describe' ? `<label class="small">Project name <input data-keep="ptitle-${id}" value="${esc(p.title)}" maxlength="200"></label>
+          <label class="small">Description <textarea rows="5" data-keep="pdetails-${id}">${esc(p.details)}</textarea></label>
+          <div class="row gap6 end"><button class="ghost" data-pform="">Back</button><button class="primary" data-pact="describe">Save and re-plan</button></div>`
+      : `<div class="row gap6 wrap"><button class="primary" data-pact="resume">Hand it back: carry on</button>
+          <button class="ghost" data-pform="directions">Give new directions</button><button class="ghost" data-pform="describe">Change the description</button>
+          <button class="ghost danger" data-pact="cancel">Cancel the project</button></div>`}
+    </div>` : '';
+  const takeBox = canTake && f === 'takeover' ? `<div class="card takeover"><b>Take over this project?</b>
+      <p class="small">Everything stops: work that's running is stopped and nothing new starts until you hand it back. Then you can carry on, give new directions, change the description, or cancel.</p>
+      <label class="small">Why (optional) <input class="note" data-keep="preason-${id}" placeholder="For example: I want to check the router first"></label>
+      <div class="row gap6 end"><button class="ghost" data-pform="">Never mind</button><button class="primary danger-fill" data-pact="takeover">Take over now</button></div></div>` : '';
+
+  const html = `<div class="row between gap8 wrap"><h3>${esc(p.title)}</h3>
+      <span class="stage-chip ${p.status}">${esc(projectLabel(row))}</span></div>
+    <div class="row wrap gap8 small muted"><span class="tag with-pic">${avatarImg(lead, 'tiny')}${esc(lead?.name || 'Lead')} leads it</span>
+      ${v.plan_v ? `<span>Plan v${v.plan_v}</span>` : ''}<span>Started ${ago(p.created)}</span><span>#${p.id}</span></div>
+    ${pausedBox}${takeBox}
+    ${p.status === 'needs_you' && v.ask ? projectAsk({ ...row, question: p.question, payload: { ...row.payload, ask: v.ask } }, 'page')
+      : p.status === 'needs_you' ? `<h4>Question for you</h4>${mdBox(p.question)}<div class="row gap6"><textarea class="note grow" rows="2" data-note="page-${p.id}" placeholder="Your answer"></textarea><button class="primary" data-approve="${p.id}">Send</button></div>` : ''}
+    <div class="tabs" role="tablist">${[['plan', 'Plan'], ['lanes', 'Who does what'], ['timeline', 'Timeline'], ['brief', 'The brief']].map(([k, label]) =>
+      `<button type="button" role="tab" data-ptab="${k}" aria-selected="${projUi.tab === k}">${label}</button>`).join('')}</div>
+    <div class="ptab">${projUi.tab === 'plan' ? planTab : projUi.tab === 'lanes' ? lanesTab : projUi.tab === 'timeline' ? timeTab
+      : `${mdBox(p.details || '(no description)')}${p.output && finished ? `<h4>Outcome</h4>${mdBox(p.output)}` : ''}`}</div>
+    <div class="row gap8 end wrap" style="margin-top:12px">
+      ${canTake && f !== 'takeover' ? `<button class="ghost" data-pform="takeover" title="Stop everything in this project and take the wheel">Take over</button>` : ''}
+      ${['maintenance', 'active', 'needs_you'].includes(p.status) && stage && !['scoping', 'gathering', 'merging', 'approval'].includes(stage) ? `<button class="ghost" data-padd="${p.id}">Add a task</button>` : ''}
+      ${p.status === 'maintenance' ? `<button class="ghost" data-pact="close">Close the project</button>` : ''}
+      ${p.status === 'closed' ? `<button class="ghost" data-pact="maintenance">Reopen in Maintenance</button>` : ''}
+      ${!finished && p.status !== 'paused' ? `<button class="ghost danger" data-pact="cancel">Cancel the project</button>` : ''}
+    </div>`;
+  swapHtml($('#detail'), html);
+  if (!$('#detail-dialog').open) $('#detail-dialog').showModal();
+}
+async function projectAction(act, id) {
+  if (act === 'cancel' && !confirm('Cancel this project? Work that is running stops, and nothing else in it will run.')) return;
+  const body = act === 'takeover' ? { reason: keepVal(`preason-${id}`) }
+    : act === 'change' ? { note: keepVal(`pdir-${id}`) }
+    : act === 'describe' ? { title: keepVal(`ptitle-${id}`), details: keepVal(`pdetails-${id}`), note: '' } : {};
+  await api(`/api/projects/${id}/${act === 'describe' ? 'change' : act}`, body);
+  projUi.form = null; lastJson = ''; await refresh(); showProject(id, true);
+}
+$('#detail-dialog').addEventListener('close', () => { openDetail = null; openProject = null; projUi = { tab: 'plan', form: null }; taskUi.change = null; $('#detail').dataset.last = ''; });
 
 async function showSkill(roleId, name) {
   const s = await api(`/api/skill?role=${roleId}&name=${encodeURIComponent(name)}`);
   openDetail = null;
   $('#detail').dataset.last = '';
-  $('#detail').innerHTML = `<h3>${esc(s.name.replace(/\.md$/, ''))}</h3><p class="small muted">Written by ${esc(s.role)} from experience. It lives in their skills folder; edit or delete the file to change it.</p><pre>${esc(s.content)}</pre>`;
+  $('#detail').innerHTML = `<h3>${esc(s.name.replace(/\.md$/, ''))}</h3><p class="small muted">Written by ${esc(s.role)} from experience. It lives in their skills folder; edit or delete the file to change it.</p>${mdBox(s.content)}`;
   if (!$('#detail-dialog').open) $('#detail-dialog').showModal();
 }
 
@@ -600,7 +829,8 @@ const isDirty = () => Object.keys(pending.settings).length > 0 || Object.keys(pe
 function markDirty() { const u = $('#unsaved'); if (u) u.hidden = !isDirty(); }
 const pendingRole = (r) => ({ ...r, ...(pending.models[r.id] || {}) });
 // The Dungeon Keeper's vault. Changes here save straight away.
-let vault = null, vaultEdit = null;
+let vault = null, vaultEdit = null, vaultKind = null;
+const VAULT_TYPES = { password: 'Password', token: 'Token', ssh_key: 'SSH key', totp: 'Two-factor (TOTP)', note: 'Secure note' };
 async function loadVault() { vault = await api('/api/vault'); $('#settings').dataset.last = ''; renderSettings(); }
 function vaultSection() {
   if (!vault) { loadVault(); return '<p class="muted">Opening the vault…</p>'; }
@@ -608,10 +838,20 @@ function vaultSection() {
   if (v.locked) return `<h4>Vault: the Dungeon Keeper</h4><p>The vault is locked. Type its passphrase to let the Dungeon Keeper hand out secrets again.</p>
     <div class="row gap8"><input id="v-pass" type="password" class="note" placeholder="Vault passphrase" autocomplete="current-password"><button class="primary" data-vault="unlock">Unlock</button></div>`;
   const e = vaultEdit || {};
+  const kind = vaultKind ?? e.type ?? 'password';
+  const VALUE = { password: 'Password', token: 'Token', ssh_key: 'Private key (the whole thing, with the BEGIN and END lines)', totp: 'Two-factor seed (the code under the QR code, or the otpauth:// link)', note: 'Note' };
+  const expiry = (x) => x.days_left == null ? '' : x.days_left < 0 ? `<br><span class="small error">Expired ${-x.days_left} day${x.days_left === -1 ? '' : 's'} ago</span>`
+    : x.days_left <= 14 ? `<br><span class="small" style="color:var(--warn)">Expires in ${x.days_left} day${x.days_left === 1 ? '' : 's'}</span>` : `<br><span class="small muted">Expires ${esc(x.expires)}</span>`;
   return `<h4>Vault: the Dungeon Keeper</h4>
-    <p class="small muted">The Dungeon Keeper is part of Lighthouse, not an AI. It keeps your passwords, tokens and keys encrypted on this server. Agents never see a value: the Keeper puts it into the commands that need it, and blanks it out of anything an agent writes. Changes here save straight away.</p>
+    <p class="small muted">The Dungeon Keeper is part of Lighthouse, not an AI. It keeps passwords, tokens, keys and two-factor seeds encrypted on this server. Agents never get a value: they ask the Keeper to run a command for them, and the Keeper fills the value in, checks the command is aimed at the secret's hosts, and blanks the value out of what comes back. Changes here save straight away.</p>
+    <details class="small"><summary>How safe is this?</summary><div class="md">
+      <p><b>What it protects against:</b> secrets ending up in AI conversations, logs, notes or skills; an agent using a secret you didn't give it; a secret being used against the wrong machine; agents casually printing or encoding a value.</p>
+      <p><b>What it can't fully stop:</b> the agents run as the same Linux user as Lighthouse, so an agent that deliberately sets out to break the rules could still read Lighthouse's own files. Lighthouse tells agents never to touch them and watches for changes, but it isn't a wall.</p>
+      <ul><li>Give each secret its hosts, and only the access each agent needs.</li><li>Use "Ask me" for anything important, and a passphrase if you'd rather unlock it yourself after restarts.</li><li>Use HTTPS (for example through Nginx Proxy Manager) when you open Lighthouse from other devices, so the secrets you type aren't sent in plain text over your network.</li></ul></div></details>
     <table class="models vault"><thead><tr><th>Secret</th>${state.roles.map((r) => `<th>${esc(r.name)}</th>`).join('')}<th></th></tr></thead><tbody>
-    ${v.secrets.map((x) => `<tr><td><b>${esc(x.name)}</b>${x.username ? `<br><span class="small muted">user: ${esc(x.username)}</span>` : ''}${x.note ? `<br><span class="small muted">${esc(x.note)}</span>` : ''}</td>
+    ${v.secrets.map((x) => `<tr><td><b>${esc(x.name)}</b> <span class="tag kind">${esc(VAULT_TYPES[x.type] || x.type)}</span>${x.has_totp ? ' <span class="tag kind">+ two-factor</span>' : ''}
+      ${x.username ? `<br><span class="small muted">user: ${esc(x.username)}</span>` : ''}${x.hosts.length ? `<br><span class="small muted">for: ${esc(x.hosts.join(', '))}</span>` : ''}
+      ${x.note ? `<br><span class="small muted">${esc(x.note)}</span>` : ''}${expiry(x)}</td>
       ${state.roles.map((r) => `<td><select data-vault-grant="${x.id}" data-role-id="${r.id}" aria-label="${esc(r.name)} access to ${esc(x.name)}">${ACC.map(([k, l]) => `<option value="${k}" ${(x.grants[r.id] || '') === k ? 'selected' : ''}>${l}</option>`).join('')}</select></td>`).join('')}
       <td class="row gap6"><button class="pill" data-vault="show" data-id="${x.id}">Show</button><button class="pill" data-vault="edit" data-id="${x.id}">Edit</button><button class="pill danger" data-vault="delete" data-id="${x.id}">Delete</button></td></tr>`).join('')
       || `<tr><td colspan="${state.roles.length + 2}" class="muted small">No secrets yet. Add one below.</td></tr>`}
@@ -620,8 +860,14 @@ function vaultSection() {
     <h4>${e.id ? 'Edit ' + esc(e.name) : 'Add a secret'}</h4>
     <div class="form">
       <div class="row"><label>Name <input id="v-name" maxlength="60" placeholder="NAS admin" value="${esc(e.name || '')}"></label>
-        <label>Username (optional) <input id="v-user" maxlength="200" autocomplete="off" value="${esc(e.username || '')}"></label></div>
-      <label>${e.id ? 'New password, token or key (leave empty to keep it)' : 'Password, token or key'} <input id="v-value" type="password" autocomplete="new-password"></label>
+        <label>Kind <select id="v-type" ${e.id ? 'disabled' : ''}>${Object.entries(VAULT_TYPES).map(([k, l]) => `<option value="${k}" ${kind === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label></div>
+      ${['password', 'ssh_key', 'token'].includes(kind) ? `<label>Username (optional) <input id="v-user" maxlength="200" autocomplete="off" value="${esc(e.username || '')}"></label>` : ''}
+      <label>${e.id ? `New ${VALUE[kind].split(' (')[0].toLowerCase()} (leave empty to keep it)` : VALUE[kind]}
+        ${kind === 'ssh_key' || kind === 'note' ? '<textarea id="v-value" rows="4" autocomplete="off" spellcheck="false"></textarea>' : '<input id="v-value" type="password" autocomplete="new-password">'}</label>
+      ${kind === 'password' ? `<label>Two-factor seed (optional) <input id="v-totp" type="password" autocomplete="off" placeholder="${e.has_totp ? 'Kept. Type a new one to replace it, or a single space to remove it' : 'If this login also asks for a 6-digit code'}"></label>` : ''}
+      <div class="row"><label>Hosts it's for (recommended) <input id="v-hosts" placeholder="nas.local, 192.168.1.10" value="${esc((e.hosts || []).join(', '))}"></label>
+        <label>Expires (optional) <input id="v-expires" type="date" value="${esc(e.expires || '')}"></label></div>
+      <p class="hint">With hosts set, agents can only use it in commands aimed at those machines or sites. Lighthouse reminds you two weeks before a secret expires.</p>
       <label>Note (optional) <input id="v-note" maxlength="500" placeholder="What it's for" value="${esc(e.note || '')}"></label>
       <div class="row end gap8">${e.id ? '<button class="ghost" data-vault="cancel-edit">Cancel</button>' : ''}<button class="primary" data-vault="save">${e.id ? 'Save secret' : 'Add secret'}</button></div>
     </div>
@@ -637,11 +883,14 @@ async function vaultAction(el, d) {
   const act = d.vault;
   if (act === 'unlock') await api('/api/vault/unlock', { passphrase: $('#v-pass').value });
   else if (act === 'save') {
-    await api('/api/vault/secret', { id: vaultEdit?.id, name: $('#v-name').value, username: $('#v-user').value, value: $('#v-value').value, note: $('#v-note').value });
-    vaultEdit = null;
+    const totp = $('#v-totp')?.value;
+    await api('/api/vault/secret', { id: vaultEdit?.id, type: $('#v-type').value, name: $('#v-name').value, username: $('#v-user')?.value || '',
+      value: $('#v-value').value, note: $('#v-note').value, hosts: $('#v-hosts').value, expires: $('#v-expires').value,
+      totp: totp ? totp : (vaultEdit ? null : '') });
+    vaultEdit = null; vaultKind = null;
     document.querySelectorAll('#settings [id^="v-"]').forEach((i) => { i.value = ''; });   // ready for the next one
-  } else if (act === 'edit') { vaultEdit = vault.secrets.find((x) => x.id === d.id); document.querySelectorAll('#settings [id^="v-"]').forEach((i) => { i.value = ''; }); }
-  else if (act === 'cancel-edit') { vaultEdit = null; document.querySelectorAll('#settings [id^="v-"]').forEach((i) => { i.value = ''; }); }
+  } else if (act === 'edit') { vaultEdit = vault.secrets.find((x) => x.id === d.id); vaultKind = null; document.querySelectorAll('#settings [id^="v-"]').forEach((i) => { i.value = ''; }); }
+  else if (act === 'cancel-edit') { vaultEdit = null; vaultKind = null; document.querySelectorAll('#settings [id^="v-"]').forEach((i) => { i.value = ''; }); }
   else if (act === 'delete') { if (!confirm('Delete this secret? Agents will no longer be able to use it.')) return; await api('/api/vault/delete', { id: d.id }); }
   else if (act === 'show') {
     const { value } = await api('/api/vault/reveal', { id: d.id });
@@ -652,6 +901,7 @@ async function vaultAction(el, d) {
   await loadVault(); lastJson = ''; refresh();
 }
 document.addEventListener('change', async (ev) => {
+  if (ev.target.id === 'v-type') { vaultKind = ev.target.value; const keep = ['v-name', 'v-hosts', 'v-note', 'v-expires'].map((i) => $('#' + i)?.value); $('#settings').dataset.last = ''; renderSettings(); ['v-name', 'v-hosts', 'v-note', 'v-expires'].forEach((i, n) => { if ($('#' + i)) $('#' + i).value = keep[n] || ''; }); return; }
   const sel = ev.target.closest('[data-vault-grant]'); if (!sel) return;
   try { await api('/api/vault/grant', { id: sel.dataset.vaultGrant, role_id: +sel.dataset.roleId, how: sel.value }); await loadVault(); } catch (e) { alert(e.message); }
 });
@@ -686,6 +936,11 @@ function settingsSection(tab) {
       <td>${backupCell(r)}</td></tr>`).join('')}
     </tbody></table>
     <div class="row gap8" style="margin-top:8px"><button class="ghost" data-all-auto>Set everyone to Auto</button></div>
+    <h4>Projects</h4>
+    <label class="check"><input type="checkbox" id="s-phase-gate" ${(pending.settings.phase_gate ?? s.phase_gate) ? 'checked' : ''}> Ask me before each new phase starts</label>
+    <p class="hint">You always approve the plan first. With this off, phases follow each other without asking.</p>
+    <label class="check"><input type="checkbox" id="s-auto-merge" ${(pending.settings.auto_merge_projects ?? s.auto_merge_projects) ? 'checked' : ''}> In a plan I approved, add work that passed review without asking</label>
+    <p class="hint">Outside projects, Lighthouse always asks before adding reviewed work to the main version.</p>
     <h4>Daily meeting</h4>
     <p class="small muted">Once a day the Lead tells you and the whole team, at a high level, what everyone did, what it means for the others, what's stuck, and the plan. Every agent reads it before its next task. Days with no news are skipped.</p>
     <div class="row gap8 wrap">
@@ -746,9 +1001,9 @@ function formError(form, msg) { const p = form.querySelector('.error'); p.textCo
 // New task: goes to the Lead, who passes it on (or pick an agent yourself).
 // New project: the Lead plans it, splits it into tasks and shares them out.
 let taskMode = 'task';
-function openTaskForm(mode) {
+function openTaskForm(mode, projectId = null) {
   if (!state.roles.length) return openRoleForm();
-  taskMode = mode;
+  taskMode = mode; taskProject = projectId;
   const f = $('#task-form'), project = mode === 'project';
   f.reset(); formError(f);
   const lead = state.roles.find((r) => r.is_lead);
@@ -762,6 +1017,11 @@ function openTaskForm(mode) {
   f.elements.role_id.innerHTML = state.roles.map((r) => `<option value="${r.id}">${esc(r.name)}${r.name !== r.title ? ' (' + esc(r.title) + ')' : ''}${r.is_lead ? ', decides who does it' : ''}</option>`).join('');
   if (lead) f.elements.role_id.value = lead.id;
   $('#task-go').textContent = project ? 'Start project' : 'Start task';
+  if (projectId) {
+    const pr = state.tasks.find((t) => t.id === projectId);
+    $('#task-head').textContent = 'Add a task to the project';
+    $('#task-about').textContent = `It becomes part of "${pr ? pr.title : 'the project'}". ${lead ? lead.name : 'The Lead'} passes it on, or pick someone yourself.`;
+  }
   $('#task-dialog').showModal();
 }
 
@@ -791,8 +1051,8 @@ $('#task-form').addEventListener('submit', async (ev) => {
   if (ev.submitter?.value !== 'ok') return;
   ev.preventDefault();
   try {
-    await api('/api/tasks', { title: f.elements.title.value, details: f.elements.details.value, kind: taskMode, role_id: taskMode === 'project' ? null : +f.elements.role_id.value });
-    $('#task-dialog').close(); refresh();
+    await api('/api/tasks', { title: f.elements.title.value, details: f.elements.details.value, kind: taskMode, role_id: taskMode === 'project' ? null : +f.elements.role_id.value, project_id: taskProject });
+    $('#task-dialog').close(); lastJson = ''; await refresh();
   } catch (e) { formError(f, e.message); }
 });
 
@@ -951,6 +1211,8 @@ document.addEventListener('input', (ev) => {
   const id = ev.target.id;
   if (id === 's-attempts') pending.settings.max_attempts = +ev.target.value;
   else if (id === 's-meet-on') pending.settings.meeting_on = ev.target.checked;
+  else if (id === 's-phase-gate') pending.settings.phase_gate = ev.target.checked;
+  else if (id === 's-auto-merge') pending.settings.auto_merge_projects = ev.target.checked;
   else if (id === 's-meet-time') pending.settings.meeting_time = ev.target.value;
   else if (id === 's-minutes') pending.settings.task_minutes = +ev.target.value;
   else if (/^s-c\d$/.test(id)) pending.settings.name_customs = readCustoms('s');
@@ -1010,7 +1272,36 @@ document.addEventListener('click', async (ev) => {
     else if ('updateCancel' in d) { await api('/api/update/cancel', {}); lastJson = ''; await refresh(); renderUpdate(); }
     else if (el.id === 'open-settings') { pending = { settings: {}, models: {} }; setNames = null; $('#settings').dataset.last = ''; renderSettings(); markDirty(); $('#settings-dialog').showModal(); }
     else if (d.role) openRoleForm(roleById(+d.role));
-    else if (d.task) showDetail(+d.task);
+    else if (d.project) { if (openProject !== +d.project) projUi = { tab: 'plan', form: null }; showProject(+d.project); }
+    else if (d.task) { taskUi.change = null; showDetail(+d.task); }
+    else if (d.ptab) { projUi.tab = d.ptab; showProject(openProject, true); }
+    else if ('pform' in d) { projUi.form = d.pform || null; showProject(openProject, true); }
+    else if (d.pact) { el.disabled = true; await projectAction(d.pact, openProject); }
+    else if (d.padd) openTaskForm('task', +d.padd);
+    else if (d.pchoice) {
+      const note = el.closest('[data-ask]')?.querySelector('[data-note]')?.value.trim() || '';
+      if (d.pchoice === 'other' && !note) { const box = el.closest('[data-ask]').querySelector('[data-note]'); box.focus(); box.placeholder = 'Write what should change first'; return; }
+      if (d.pchoice === 'deny' && !confirm('Turn the plan down? The project is cancelled.')) return;
+      el.disabled = true;
+      await api(`/api/tasks/${d.answer}/answer`, { choice: d.pchoice, approve: !['deny', 'cancel'].includes(d.pchoice), note });
+      lastJson = ''; await refresh();
+    }
+    else if (d.chatSend) {
+      const text = keepVal(`chat-${d.chatSend}`).trim();
+      if (!text) return;
+      el.disabled = true;
+      await api(`/api/tasks/${d.chatSend}/chat`, { text });
+      document.querySelector(`[data-keep="chat-${d.chatSend}"]`).value = '';
+      lastJson = ''; await refresh(); showDetail(+d.chatSend, true);
+    }
+    else if (d.changeOpen) { taskUi.change = +d.changeOpen; showDetail(+d.changeOpen, true); }
+    else if ('changeClose' in d) { const id = taskUi.change; taskUi.change = null; showDetail(id, true); }
+    else if (d.changeSave) {
+      const id = +d.changeSave;
+      el.disabled = true;
+      await api(`/api/tasks/${id}/change`, { title: keepVal(`ct-${id}`), details: keepVal(`cd-${id}`) });
+      taskUi.change = null; lastJson = ''; await refresh(); showDetail(id, true);
+    }
     else if (d.tool) showTool(d.tool);
     else if ('briefing' in d) showBriefings();
     else if ('meetNow' in d) { el.disabled = true; await api('/api/meeting', {}); $('#detail-dialog').close(); lastJson = ''; refresh(); }
@@ -1027,7 +1318,7 @@ document.addEventListener('click', async (ev) => {
     else if (d.vault) await vaultAction(el, d);
     else if (d.approve || d.decline) {
       const id = +(d.approve || d.decline);
-      const note = document.querySelector(`[data-note="${id}"]`)?.value || '';
+      const note = document.querySelector(`[data-note="${id}"]`)?.value || document.querySelector(`[data-note="page-${id}"]`)?.value || '';
       el.disabled = true;
       await api(`/api/tasks/${id}/answer`, { approve: !!d.approve, note });
       refresh();

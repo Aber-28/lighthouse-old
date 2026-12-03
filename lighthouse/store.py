@@ -167,9 +167,10 @@ class Store:
         return self._run(f"INSERT INTO roles({cols}) VALUES ({marks})", (*vals.values(), time.time()))
 
     def delete_role(self, role_id):
-        self._run("UPDATE tasks SET role_id=NULL WHERE role_id=? AND status IN ('done','failed')", (role_id,))
+        self._run("UPDATE tasks SET role_id=NULL WHERE role_id=? AND status IN "
+                  "('done','failed','closed','cancelled','maintenance')", (role_id,))
         self._run("UPDATE tasks SET status='failed', output='Role was removed.' "
-                  "WHERE role_id=? AND status IN ('queued','needs_you')", (role_id,))
+                  "WHERE role_id=? AND status IN ('queued','needs_you','waiting','held')", (role_id,))
         self._run("DELETE FROM roles WHERE id=?", (role_id,))
 
     def spent_this_month(self, role_id):
@@ -215,13 +216,30 @@ class Store:
     def active_projects(self):
         return self._all("SELECT id FROM tasks WHERE kind='project' AND status='active'")
 
+    def projects(self, statuses):
+        marks = ",".join("?" * len(statuses))
+        return self._all(f"SELECT id FROM tasks WHERE kind='project' AND status IN ({marks}) ORDER BY id", tuple(statuses))
+
+    def children(self, task_id, kind=None):
+        rows = self._all("SELECT id FROM tasks WHERE parent_id=?" + (" AND kind=?" if kind else "") + " ORDER BY id",
+                         (task_id, kind) if kind else (task_id,))
+        return [self.task(r["id"]) for r in rows]
+
+    def logs_for(self, task_ids, limit=400):
+        if not task_ids:
+            return []
+        marks = ",".join("?" * len(task_ids))
+        rows = self._all(f"SELECT task_id, ts, kind, text FROM log WHERE task_id IN ({marks}) ORDER BY id DESC LIMIT ?",
+                         (*task_ids, limit))
+        return rows[::-1]
+
     def next_queued(self, role_id):
         return self.task((self._one("SELECT id FROM tasks WHERE role_id=? AND status='queued' ORDER BY id LIMIT 1",
                                     (role_id,)) or {}).get("id", -1))
 
     def reset_running(self):
         """After a restart nothing is really running, so put those tasks back in the queue."""
-        self._run("UPDATE tasks SET status='queued' WHERE status='running' AND kind IN ('work','review')")
+        self._run("UPDATE tasks SET status='queued' WHERE status='running' AND kind IN ('work','review','project','planpart')")
         self._run("UPDATE tasks SET status='needs_you' WHERE status='running' AND kind='hire'")
 
     # Log

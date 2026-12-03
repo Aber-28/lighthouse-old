@@ -11,10 +11,12 @@ import threading
 import time
 import traceback
 
+from .projects import ProjectsMixin, steps_of
 from . import gitops, names, providers
 from .providers import ProviderError, runner
 
-BLOCK = re.compile(r"```(lighthouse-task|lighthouse-status|lighthouse-hire|lighthouse-secret)\s*\n(.*?)```", re.S)
+BLOCK = re.compile(r"```(lighthouse-task|lighthouse-status|lighthouse-hire|lighthouse-secret|lighthouse-plan|lighthouse-helpers)\s*\n(.*?)```", re.S)
+PROJECT_BLOCK = re.compile(r"```(lighthouse-plan|lighthouse-helpers)\s*\n(.*?)```", re.S)
 OTHER = {"claude": "codex", "codex": "claude"}
 NAMES = {"claude": "Claude Code", "codex": "Codex"}
 
@@ -126,13 +128,16 @@ def classify(message):
     return "other"
 
 
-class Engine:
+class Engine(ProjectsMixin):
     def __init__(self, store, home):
         self.store = store
         self.home = home
         self.busy = {}      # role_id -> task_id
         self.procs = {}     # task_id -> running process
         self.limited = {}   # provider -> time its usage limit is expected to reset
+        from .keeper import Keeper
+        self.keeper = Keeper(self)
+        self._starting = set()   # projects whose approved plan is being set up
         self.lock = threading.Lock()
         self.running = False
         self.paused = ""    # when set (the reason), no new tasks start; running ones finish
@@ -404,12 +409,7 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
 
     def tick(self):
         """Start the next queued task for every role that is free, and close projects whose work is all done."""
-        for p in self.store.active_projects():
-            kids = self.store.descendants(p["id"])
-            if kids and all(k["status"] in ("done", "failed") for k in kids):
-                done = sum(k["status"] == "done" for k in kids)
-                self.store.update_task(p["id"], status="done")
-                self.store.log(p["id"], "done", f"Project finished: {done} of {len(kids)} tasks done")
+        self.project_tick()
         if self.paused:
             return
         providers.TIMEOUT = max(5, int(self.store.get("task_minutes", 30))) * 60
@@ -433,6 +433,7 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
             traceback.print_exc()
             self._fail(task["id"], f"Something went wrong inside Lighthouse: {e}")
         finally:
+            self.keeper.revoke(task["id"])
             self.stuck.pop(task["id"], None)
             self.guard_self(task)
             with self.lock:
@@ -441,7 +442,7 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
     def handle_failure(self, task, msg):
         """Guardrail: try again a few times, then ask you: try again, use a stronger model, or stop."""
         now = self.store.task(task["id"])
-        if not now or now["status"] == "failed":   # cancelled
+        if not now or self.stopped(task["id"]):   # cancelled, or you took over
             return
         low = msg.lower()
         if "not installed" in low or "sign in" in low or "usage limit" in low:
@@ -581,6 +582,8 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
         if access != "full" and task["answer"].startswith("Approved"):
             access = "full"
             self.store.log(tid, "access", "You approved, so this turn runs with full access")
+        if self.planning(task):
+            access = "readonly"   # planning only looks; nothing changes until you approve the plan
 
         provider, why = self.pick_provider(role)
         switched_note = why
@@ -597,10 +600,10 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
                 result = runner(provider)(
                     prompt, ws, model=self.model_for(role, task, provider), access=access,
                     session=task["session"] if resuming else "",
-                    on_event=self.watch(tid), procs=self.procs, key=tid, env=self.vault_env(role, task))
+                    on_event=self.watch(tid), procs=self.procs, key=tid, env=self.keeper.env_for_run(role, task))
                 break
             except ProviderError as e:
-                if self.store.task(tid)["status"] == "failed":  # cancelled
+                if self.stopped(tid):   # cancelled, or you took over
                     return
                 kind = classify(str(e))
                 other = OTHER[provider]
@@ -623,12 +626,16 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
         if tid in self.stuck:
             raise ProviderError(self.stuck[tid])
 
-        if self.store.task(tid)["status"] == "failed":  # cancelled while running
+        if self.stopped(tid):   # cancelled, or you took over, while it ran
             return
         if branch:
             gitops.save(ws, f"Task #{tid}: {task['title']}")
         text, handoffs, hires, status, asks = parse_everything(result["text"])
         text = self.scrub_after(role, task, text)
+        planning = self.planning(task)
+        if planning and handoffs:
+            self.store.log(tid, "plan", "Hand-offs ignored: nothing starts until you approve the plan")
+            handoffs = []
         for h in handoffs:
             target = self.store.role_by_name(str(h.get("role", ""))) or role
             hold = self.runaway(tid)
@@ -637,7 +644,7 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
             self.store.log(tid, "handoff", f"Handed task #{new_id} to {target['name']}: {h['title']}")
             if hold:
                 self.store.log(new_id, "ask", hold)
-        for h in hires:
+        for h in ([] if task["kind"] == "project" and planning else hires):
             self.propose_hire(role, tid, h)
         for name, mtime in self._snapshot(role).items():
             if name not in before:
@@ -648,8 +655,16 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
         state = (status or {}).get("state", "done")
         fields = dict(output=text, session=result["session"] or "", provider_used=provider,
                       cost=task["cost"] + result["cost"], tokens=task["tokens"] + result["tokens"], answer="")
+        if self.chat_reply(tid, task, text, fields):
+            return
         keeper_q = self.keeper_requests(role, self.store.task(tid), asks)
-        if keeper_q:
+        planned = (task["kind"] == "project" and planning and not keeper_q
+                   and state not in ("needs-you", "needs_you", "blocked"))
+        if planned:
+            from .vault import scrub
+            raw = scrub(result["text"], self.vault.values() if self.vault else [])
+            self.after_lead_turn(self.store.task(tid), text, hires, dict(fields, raw=raw))
+        elif keeper_q:
             self.store.update_task(tid, status="needs_you", question=keeper_q[0], payload=keeper_q[1], **fields)
             self.store.log(tid, "ask", keeper_q[0])
         elif state in ("needs-you", "needs_you", "blocked"):
@@ -666,6 +681,85 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
             self.store.update_task(tid, status="done", question="", **fields)
             self.store.log(tid, "done", "Finished")
 
+    def project_root(self, task):
+        cur, n = task, 0
+        while cur and n < 50:
+            if cur["kind"] == "project":
+                return cur
+            cur = self.store.task(cur["parent_id"]) if cur["parent_id"] else None
+            n += 1
+        return None
+
+    def planning(self, task):
+        """True for a look-only planning turn: the Lead planning a project, or a teammate writing a plan part."""
+        return task["kind"] == "planpart" or (task["kind"] == "project"
+                                              and task["payload"].get("stage") in ("scoping", "merging"))
+
+    def stopped(self, tid):
+        t = self.store.task(tid)
+        return not t or t["status"] in ("failed", "held", "paused", "cancelled")
+
+    def stop_process(self, tid):
+        proc = self.procs.get(tid)
+        if proc:
+            try:
+                os.killpg(proc.pid, 9)
+            except OSError:
+                proc.kill()
+
+    # Chatting with an agent about a task
+    def chat(self, tid, text):
+        t = self.store.task(tid)
+        text = (text or "").strip()[:4000]
+        if not t or not text or t["kind"] not in ("work", "project"):
+            return False
+        p = dict(t["payload"])
+        p["chat"] = (p.get("chat") or [])[-40:] + [{"who": "you", "text": text, "at": time.time()}]
+        if t["status"] == "running":
+            p["chat_waiting"] = True   # it reads it as soon as this turn ends
+            self.store.update_task(tid, payload=p)
+            self.store.log(tid, "you", "Sent a message (they'll read it when this turn ends)")
+            return True
+        if t["status"] in ("held", "paused", "waiting"):
+            self.store.update_task(tid, payload=p)
+            self.store.log(tid, "you", "Sent a message (they'll read it when they start again)")
+            return True
+        p.pop("retry_ask", None)
+        self.store.update_task(tid, status="queued", question="", answer="Chat: " + text, payload=p)
+        self.store.log(tid, "you", f"Message: {text[:300]}")
+        return True
+
+    def chat_reply(self, tid, task, text, fields):
+        """Saves the agent's reply in the chat. If you wrote again while it worked, it answers that next."""
+        now = self.store.task(tid)
+        p = dict(now["payload"])
+        if not (task["answer"].startswith("Chat:") or p.get("chat_waiting")):
+            return False
+        role = self.store.role(task["role_id"])
+        p["chat"] = (p.get("chat") or []) + [{"who": role["name"] if role else "Agent", "text": text, "at": time.time()}]
+        if p.pop("chat_waiting", None):
+            reply = p["chat"].pop()
+            unread = [m for m in p["chat"] if m["who"] == "you" and m["at"] > task["updated"]]
+            p["chat"].insert(len(p["chat"]) - len(unread), reply)   # its reply goes before what you sent meanwhile
+            self.store.update_task(tid, status="queued", question="", payload=p,
+                                   **dict(fields, answer="Chat: " + "\n\n".join(m["text"] for m in unread)))
+            self.store.log(tid, "chat", "Reading the message you sent while it worked")
+            return True
+        self.store.update_task(tid, payload=p)
+        return False
+
+    def change_task(self, tid, title, details):
+        """Change what a task asks for and start it again from the top."""
+        t = self.store.task(tid)
+        if not t or t["kind"] not in ("work",) or not (title or "").strip():
+            return False
+        self.stop_process(tid)
+        p = {k: v for k, v in t["payload"].items() if k not in ("retry_ask", "last_error", "attempts", "chat_waiting")}
+        self.store.update_task(tid, title=title.strip()[:200], details=(details or "").strip(), status="queued",
+                               question="", answer="", session="", output="", payload=p)
+        self.store.log(tid, "you", "Changed the task and started it again")
+        return True
+
     # The Dungeon Keeper: secrets for agents, without them ever seeing the values
     vault = None
 
@@ -679,16 +773,6 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
         return [s["id"] for s in v.listing()
                 if s["id"] in once or (not supervised and v.access(s["id"], role["id"]) == "always")]
 
-    def vault_env(self, role, task):
-        sids = self.secrets_for(role, task)
-        if sids:
-            names = ", ".join(s["name"] for s in self.vault.listing() if s["id"] in sids)
-            self.store.log(task["id"], "keeper", f"The Dungeon Keeper handed over: {names}")
-            for s in self.vault.listing():
-                if s["id"] in sids:
-                    self.store.vault_log(s["name"], role["name"], task["id"], "used")
-        return self.vault.env_for(sids) if sids else {}
-
     def keeper_prompt(self, role, task):
         v = self.vault
         if not v:
@@ -697,18 +781,33 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
             return ("\n# Secrets\nThe Dungeon Keeper's vault is locked right now. If you need a password or key, "
                     "say so (status needs-you) and the person will unlock it.\n")
         now = set(self.secrets_for(role, task))
-        mine = [s for s in v.listing() if s["id"] in now]
-        on_request = [s for s in v.listing() if s["id"] not in now and v.access(s["id"], role["id"])]
-        lines = [f"- {s['name']}: use ${s['env']} in commands" + (f" (username in ${s['env']}_USER)" if s["username"] else "")
-                 + (f". {s['note']}" if s["note"] else "") for s in mine]
-        ask = [f"- {s['name']}" for s in on_request]
-        return ("\n# Secrets (from the Dungeon Keeper)\n"
-                "Passwords, tokens and keys are kept by the Dungeon Keeper. You never see the values: they are in "
-                "environment variables for your commands. Use the variable (like $LH_V_NAS_ADMIN) directly in a command. "
-                "Never print, echo, save or repeat a secret's value, and never put one in a file, note, skill or a message to a teammate.\n"
-                + ("Ready for you now:\n" + "\n".join(lines) + "\n" if lines else "")
-                + ("You may ask for:\n" + "\n".join(ask) + "\n" if ask else "")
-                + "To ask for a secret you need (one listed above, or one you think the person has), add a block and "
+        listing = v.listing()
+        mine = [s for s in listing if s["id"] in now]
+        on_request = [s for s in listing if s["id"] not in now and v.access(s["id"], role["id"])]
+        if not mine and not on_request and not listing:
+            return ""
+
+        def line(s):
+            bits = [s["type"].replace("_", " ")] + (["has a username"] if s["username"] else []) \
+                + (["two-factor"] if s["has_totp"] or s["type"] == "totp" else []) \
+                + ([f"only for {', '.join(s['hosts'])}"] if s["hosts"] else [])
+            return f"- {s['name']} ({', '.join(bits)})" + (f": {s['note']}" if s["note"] else "")
+        return ("\n# Secrets (kept by the Dungeon Keeper)\n"
+                "Passwords, tokens, keys and two-factor codes are kept by the Dungeon Keeper. You never see the values. "
+                "To use one, ask the Keeper to run the command for you; it fills the value in and blanks it out of "
+                "the output:\n"
+                "  lh-keeper run \"NAS admin\" -- ssh {USER}@nas.local uptime\n"
+                "  lh-keeper run \"NAS admin\" -- ssh -i {KEYFILE} {USER}@{HOST} df -h\n"
+                "  lh-keeper run \"Docker Hub\" --stdin -- docker login -u me --password-stdin\n"
+                "  lh-keeper run \"Postgres\" --env PGPASSWORD -- psql -h db.local -U app -c \"select 1\"\n"
+                "Placeholders: {SECRET}, {USER}, {TOTP} (current two-factor code), {KEYFILE} (a temporary key file), "
+                "{HOST}. Prefer --stdin or --env over {SECRET} on the command line. A secret with hosts only works "
+                "in commands aimed at those hosts. `lh-keeper code NAME` gives a current two-factor code; "
+                "`lh-keeper list` shows what you can use. Never try to print, save or pass on a secret's value, "
+                "and never put one in a file, note, skill or a message to a teammate.\n"
+                + ("Ready for you now:\n" + "\n".join(line(s) for s in mine) + "\n" if mine else "")
+                + ("You may ask for:\n" + "\n".join(line(s) for s in on_request) + "\n" if on_request else "")
+                + "To ask for a secret (one listed above, or one you think the person has), add a block and "
                 "finish; the person decides, then you continue:\n```lighthouse-secret\n"
                 '{"name": "NAS admin", "why": "one plain sentence"}\n```\n')
 
@@ -769,7 +868,10 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
         if chain >= self.MAX_CHAIN:
             return (f"This would be hand-off number {chain} in a row. Agents may be going round in circles. "
                     "Start this task anyway?")
-        if root and len(self.store.descendants(root["id"])) >= self.MAX_PROJECT_TASKS:
+        kids = self.store.descendants(root["id"]) if root else []
+        planned = (sum(1 for _ in steps_of(root["payload"].get("plan") or {})) + sum(k["kind"] == "planpart" for k in kids)
+                   if root else 0)
+        if root and len(kids) - planned >= self.MAX_PROJECT_TASKS:
             return (f"The project \"{root['title']}\" already has {self.MAX_PROJECT_TASKS} or more tasks. "
                     "Start this one too?")
         return ""
@@ -796,17 +898,24 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
         self.store.log(hid, "ask", q)
         self.store.log(tid, "hire", f"Asked you to approve hiring a {title}")
 
-    def hire(self, task):
-        p = task["payload"]
+    def hire_now(self, p, lead=None):
+        """Adds a teammate (you approved it). Returns the new role's id."""
         theme = names.theme_hint(*self.name_choice())
         taken = [r["name"] for r in self.store.roles()]
-        name = p.get("name") if theme and p.get("name") and p["name"].lower() not in {t.lower() for t in taken} \
+        name = names.clean(p.get("name", "")) if theme and p.get("name") and p["name"].lower() not in {t.lower() for t in taken} \
             else self.name_for(p["title"], p["job"])
-        rid = self.store.save_role({"name": name, "title": p["title"], "job": p["job"], "provider": p["provider"],
+        rid = self.store.save_role({"name": name, "title": p["title"], "job": p["job"],
+                                    "provider": p.get("provider") if p.get("provider") in OTHER else "auto",
                                     "model": "auto", "backup_model": "auto", "access": "inherit",
                                     "review": 1 if re.search(r"develop|engineer|code|program|script", p["title"] + p["job"], re.I) else 0})
         self.write_profile(rid)
         self.find_picture(rid)
+        return rid
+
+    def hire(self, task):
+        p = task["payload"]
+        rid = self.hire_now(p)
+        name = self.store.role(rid)["name"]
         self.store.update_task(task["id"], status="done", question="", output=f"Hired {name} as {p['title']}.")
         self.store.log(task["id"], "done", f"Hired {name} as {p['title']}")
         lead = self.store.role(p.get("from_role")) or self.store.lead()
@@ -879,6 +988,16 @@ or, if it needs fixing, {{"state": "done", "verdict": "changes", "notes": "exact
                                tokens=rtask["tokens"] + result["tokens"], provider_used=provider)
         if verdict.startswith("pass"):
             self.store.log(of["id"], "review", f"{reviewer['name']} approved the work")
+            proj = self.project_root(of)
+            if proj and proj["payload"].get("plan") and self.store.get("auto_merge_projects", True):
+                try:
+                    gitops.merge(self.workspace(self.store.role(of["role_id"])), of["branch"], f"Task #{of['id']}: {of['title']}")
+                    self.store.update_task(of["id"], status="done", question="")
+                    self.store.log(of["id"], "done", f"{reviewer['name']} reviewed it and it passed, so it was added to "
+                                   "the main version (part of a plan you approved)")
+                    return
+                except RuntimeError as e:
+                    self.store.log(of["id"], "error", str(e))
             self.ask_merge(of, f"{reviewer['name']} reviewed it and it passed.")
         elif of["rounds"] >= 2:
             self.ask_merge(of, f"After two rounds {reviewer['name']} still wants changes: {notes or text[:300]}")
@@ -902,6 +1021,11 @@ or, if it needs fixing, {{"state": "done", "verdict": "changes", "notes": "exact
         history = ""
         if task["answer"].startswith("Review:"):
             history = f"\nYou already did this task once. {task['answer'][len('Review: '):]}\nFix that.\n"
+        elif task["answer"].startswith("Chat:"):
+            thread = "\n".join(f"- {m['who']}: {m['text'][:1500]}" for m in (task["payload"].get("chat") or [])[-12:])
+            history = (f"\nYou worked on this before. What you reported:\n{(task['output'] or '(nothing)')[:3000]}\n"
+                       f"\nYour conversation with the person about it:\n{thread}\n"
+                       "Reply to their latest message. If it asks for more work, do it (within your access level).\n")
         elif task["answer"]:  # answered, but the earlier session can't be resumed: give the whole story
             history = f"\nEarlier you asked: {task['question']}\nThe person replied: {task['answer']}\n"
         takeover = (f"\nIMPORTANT: {switched}. Read ./{note} first and carry on from where it stopped. "
@@ -925,10 +1049,12 @@ or, if it needs fixing, {{"state": "done", "verdict": "changes", "notes": "exact
         self_dir = getattr(self, "repo_dir", "the Lighthouse program folder")
         if task.get("payload", {}).get("last_error"):
             history += f"\nThe last attempt at this task failed: {task['payload']['last_error']}\nTry a different approach.\n"
-        project_note = ("# This is a project\nPlan it: break it into clear tasks and hand each one to the teammate who fits "
-                        "best (hire if nobody fits). Do small parts yourself only. Keep the plan in your handover note. "
-                        "In your summary, tell the person the plan in a few plain lines.\n\n"
-                        if task.get("kind") == "project" else "")
+        project_note = self.project_prompt(task) if "payload" in task else ""
+        if not project_note and task.get("kind") == "project":   # a project from before 0.4
+            project_note = ("# This is a project\nPlan it: break it into clear tasks and hand each one to the teammate "
+                            "who fits best (hire if nobody fits). Do small parts yourself only.\n\n")
+        if task.get("payload", {}).get("project") and not project_note:
+            project_note = self.step_context(task)
         git = (f"\n- Your work is on its own copy (git branch {branch}) in this folder. Lighthouse saves it and a "
                "teammate reviews it before it joins the main version. Don't switch branches.") if branch else ""
         profile = f"\n# Your profile\n{role['profile'].strip()}\n" if role["profile"].strip() else ""
@@ -948,7 +1074,7 @@ Your skills (playbooks you wrote on earlier tasks, in ./skills/):
 {skills}
 Read any that fit before you start, and follow them.
 {lead}
-{project_note}# {'Project' if task.get('kind') == 'project' else 'Task'} #{task['id']}: {task['title']}
+{project_note}# {'Project' if task.get('kind') == 'project' else 'Plan part' if task.get('kind') == 'planpart' else 'Task'} #{task['id']}: {task['title']}
 {task['details'] or '(no extra details)'}
 {history}
 # Rules
@@ -968,6 +1094,9 @@ Read any that fit before you start, and follow them.
 - Talk to the person in plain, simple English, like a helpful colleague. No code, commands, file paths,
   logs or technical jargon in what you say to them, unless they ask for it. Keep it short: what you did,
   what you found, and what happens next.
+- Format it so it is easy to scan (it is shown as Markdown): short paragraphs; bullet points for lists;
+  numbered steps for anything done in order; a small table when comparing things; **bold** for the one
+  thing they must not miss. If you need something from them, say that first.
 - End your reply with that short summary, then exactly one status block:
 ```lighthouse-status
 {{"state": "done"}}
@@ -982,6 +1111,12 @@ Read any that fit before you start, and follow them.
 
 Make those fixes in this folder (same branch), update the handover note, and end with a short plain-English
 summary and one lighthouse-status block."""
+        if task["answer"].startswith("Chat:"):
+            return f"""The person sent you a message about task #{task['id']}:
+{task['answer'][len('Chat: '):]}
+
+Reply to them. If it asks for more work, do it (within your access level), keeping the handover note up to date.
+Follow the same rules as before: plain simple English, easy to scan, and end with one lighthouse-status block."""
         return f"""The person replied to your question ("{task['question']}"):
 {task['answer']}
 
@@ -994,6 +1129,8 @@ short summary and one lighthouse-status block."""
         task = self.store.task(task_id)
         if not task or task["status"] != "needs_you":
             return False
+        if task["kind"] == "project" and task["payload"].get("ask"):
+            return self.project_answer(task, approve, note, choice)
         if task["payload"].get("keeper"):
             k = task["payload"]["keeper"]
             payload = {key: val for key, val in task["payload"].items() if key != "keeper"}
@@ -1075,6 +1212,9 @@ short summary and one lighthouse-status block."""
             self._fail(task["id"], f"Could not hire: {e}")
 
     def cancel(self, task_id):
+        t = self.store.task(task_id)
+        if t and t["kind"] == "project" and t["payload"].get("stage"):
+            return self.cancel_project(task_id, "You cancelled it.")
         self.store.update_task(task_id, status="failed", output="Cancelled.")
         self.store.log(task_id, "you", "Cancelled")
         proc = self.procs.get(task_id)

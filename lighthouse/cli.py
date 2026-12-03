@@ -28,9 +28,15 @@ def cmd_start(a):
     serve(a.port, a.lan)
 
 
+def _token():
+    from .server import access_token, home_dir
+    return access_token(home_dir())
+
+
 def cmd_status(a):
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/api/state", timeout=3) as r:
+        req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/state", headers={"Authorization": f"Bearer {_token()}"})
+        with urllib.request.urlopen(req, timeout=3) as r:
             print(f"Lighthouse is running: http://127.0.0.1:{PORT}")
             return 0
     except OSError as e:

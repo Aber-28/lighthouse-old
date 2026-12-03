@@ -27,6 +27,7 @@ class LighthouseTest(unittest.TestCase):
         self.app.engine.start()
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app))
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.app.engine.keeper.url = self.base + "/api/keeper"
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
     def tearDown(self):
@@ -35,7 +36,8 @@ class LighthouseTest(unittest.TestCase):
         shutil.rmtree(self.home, ignore_errors=True)
 
     def call(self, path, body=None, headers=None, expect=None):
-        h = {"Content-Type": "application/json", "X-Lighthouse": "1", **(headers or {})}
+        h = {"Content-Type": "application/json", "X-Lighthouse": "1", "Authorization": f"Bearer {self.app.token}",
+             **(headers or {})}
         req = urllib.request.Request(self.base + path, data=None if body is None else json.dumps(body).encode(),
                                      headers=h)
         if expect:
@@ -217,6 +219,94 @@ class LighthouseTest(unittest.TestCase):
         week = providers.USAGE["claude"]["week"]
         self.assertEqual(week["pct"], 100.0)
         self.assertGreater(week["resets"], time.time())   # never stuck at 100% for good
+
+    # Projects
+    def project(self, pid):
+        return self.call(f"/api/projects/{pid}")
+
+    def wait_project(self, pid, status, stage=None, secs=15):
+        end = time.time() + secs
+        while time.time() < end:
+            v = self.project(pid)
+            if v["project"]["status"] == status and (stage is None or v["stage"] == stage):
+                return v
+            time.sleep(0.1)
+        self.fail(f"project {pid} is {v['project']['status']}/{v['stage']}, wanted {status}/{stage}")
+
+    def test_project_plan_phases_and_wrapup(self):
+        pid = self.call("/api/tasks", {"title": "Back up the NAS", "kind": "project"})["id"]
+        v = self.wait_project(pid, "needs_you", "approval")
+        self.assertEqual(v["ask"], "plan")
+        self.assertEqual([len(ph["steps"]) for ph in v["plan"]["phases"]], [2, 1])
+        self.assertFalse(v["tasks"])   # nothing starts before you approve
+        self.call(f"/api/tasks/{pid}/answer", {"approve": False, "choice": "other"}, expect=400)   # needs a note
+        self.call(f"/api/tasks/{pid}/answer", {"approve": False, "choice": "other", "note": "Write it up twice"})
+        v = self.wait_project(pid, "needs_you", "approval")
+        self.assertEqual(v["plan_v"], 2)
+        self.assertEqual(v["plan"]["phases"][1]["steps"][0]["title"], "Write it up again")
+        self.call(f"/api/tasks/{pid}/answer", {"approve": True})
+        v = self.wait_project(pid, "needs_you", "gate")
+        self.assertEqual([st["state"] for st in v["plan"]["phases"][0]["steps"]], ["done", "done"])
+        self.assertEqual(len(v["tasks"]), 2)   # phase 2 hasn't started
+        s1, s2 = (self.call(f"/api/tasks/{st['task']}") for st in v["plan"]["phases"][0]["steps"])
+        self.assertLess(s1["updated"], min(l["ts"] for l in s2["log"] if l["kind"] == "start" and "working" in l["text"]))
+        self.call(f"/api/tasks/{pid}/answer", {"approve": True, "choice": "start"})
+        v = self.wait_project(pid, "needs_you", "wrapup")
+        self.call(f"/api/tasks/{pid}/answer", {"approve": True, "choice": "maintenance"})
+        v = self.wait_project(pid, "maintenance")
+        self.assertTrue(any("Gave" in l["text"] for l in v["timeline"]))
+        tid = self.call("/api/tasks", {"title": "Small fix later", "project_id": pid})["id"]
+        self.assertEqual(self.call(f"/api/tasks/{tid}")["parent_id"], pid)
+        self.call(f"/api/projects/{pid}/close", {})
+        self.assertEqual(self.project(pid)["project"]["status"], "closed")
+
+    def test_project_helpers_and_deny(self):
+        pid = self.call("/api/tasks", {"title": "Plan the lab helpers-please", "kind": "project"})["id"]
+        v = self.wait_project(pid, "needs_you", "approval")
+        parts = [t for t in v["tasks"] if t["kind"] == "planpart"]
+        self.assertEqual(len(parts), 1)
+        self.assertEqual(parts[0]["status"], "done")
+        self.call(f"/api/tasks/{pid}/answer", {"approve": False, "choice": "deny"})
+        self.assertEqual(self.project(pid)["project"]["status"], "cancelled")
+
+    def test_project_takeover_and_resume(self):
+        self.call("/api/settings", {"phase_gate": True})
+        pid = self.call("/api/tasks", {"title": "Tidy the cables", "kind": "project"})["id"]
+        self.wait_project(pid, "needs_you", "approval")
+        self.call(f"/api/tasks/{pid}/answer", {"approve": True})
+        self.wait_project(pid, "needs_you", "gate")
+        self.call(f"/api/projects/{pid}/takeover", {"reason": "I want to check something"})
+        v = self.project(pid)
+        self.assertEqual(v["project"]["status"], "paused")
+        self.assertEqual(v["paused"]["reason"], "I want to check something")
+        self.call(f"/api/projects/{pid}/resume", {})
+        v = self.wait_project(pid, "needs_you", "gate")
+        self.assertIn("Start it?", v["project"]["question"])
+        # New directions while paused: the Lead revises the plan, finished steps keep their work
+        self.call(f"/api/projects/{pid}/takeover", {"reason": "change"})
+        self.call(f"/api/projects/{pid}/change", {"note": "Write it up twice"})
+        v = self.wait_project(pid, "needs_you", "approval")
+        self.assertEqual(v["plan"]["phases"][0]["steps"][0]["state"], "done")
+        self.call(f"/api/tasks/{pid}/answer", {"approve": True})
+        v = self.wait_project(pid, "needs_you", "wrapup")
+        self.assertEqual(v["plan"]["phases"][1]["steps"][0]["title"], "Write it up again")
+
+    def test_task_chat_and_change(self):
+        rid = self.role("Researcher")["id"]
+        tid = self.call("/api/tasks", {"title": "Summarise logs", "role_id": rid})["id"]
+        self.wait(tid, "done")
+        self.call(f"/api/tasks/{tid}/chat", {"text": "Which log was biggest?"})
+        end = time.time() + 8
+        while time.time() < end:
+            t = self.call(f"/api/tasks/{tid}")
+            if t["status"] == "done" and len(t["payload"].get("chat", [])) == 2:
+                break
+            time.sleep(0.1)
+        self.assertEqual(t["payload"]["chat"][1]["text"], "Got your message. Here is my answer.")
+        self.call(f"/api/tasks/{tid}/change", {"title": "Summarise last week's logs", "details": "Only errors"})
+        t = self.wait(tid, "done")
+        self.assertEqual(t["title"], "Summarise last week's logs")
+        self.assertTrue(any("Changed the task" in l["text"] for l in t["log"]))
 
     def test_review_and_merge(self):
         dev = self.role("Developer")
@@ -439,7 +529,8 @@ class LighthouseTest(unittest.TestCase):
 
     def test_dungeon_keeper(self):
         ops = self.role("Ops")
-        sid = self.call("/api/vault/secret", {"name": "NAS admin", "username": "root", "value": "hunter2-long-pw"})["id"]
+        sid = self.call("/api/vault/secret", {"name": "NAS admin", "username": "root", "value": "hunter2-long-pw",
+                                              "hosts": "nas.local, 192.168.1.10", "totp": "JBSWY3DPEHPK3PXP"})["id"]
         v = self.call("/api/vault")
         self.assertNotIn("hunter2", json.dumps(v))                         # values never leave unless you ask
         # an agent asks for a secret it may not use yet: you're asked
@@ -449,21 +540,50 @@ class LighthouseTest(unittest.TestCase):
         self.call(f"/api/tasks/{tid}/answer", {"choice": "always", "approve": True})
         self.wait(tid, "done")
         self.assertEqual(self.call("/api/vault")["secrets"][0]["grants"][str(ops["id"])], "always")
-        # a run gets the value in its commands, and anything it writes is blanked out
+        # the Keeper runs the command with the value filled in; the agent only sees blanked-out output
         tid2 = self.call("/api/tasks", {"title": "leak-secret please", "role_id": ops["id"]})["id"]
         t2 = self.wait(tid2, "done")
         self.assertNotIn("hunter2", t2["output"])
-        self.assertIn("[secret: NAS admin]", t2["output"])
+        self.assertNotIn("aHVudGVyMi1sb25nLXB3", t2["output"])      # not even base64-encoded
+        self.assertIn("user=root at nas.local: [secret: NAS admin]", t2["output"])
+        self.assertIn("env:nothing", t2["output"])                  # no raw value in the agent's environment
+        # what the Keeper refuses: printing it, the wrong host, a look-alike host; two-factor codes work
+        tid3 = self.call("/api/tasks", {"title": "keeper-tricks please", "role_id": ops["id"]})["id"]
+        out = self.wait(tid3, "done")["output"]
+        self.assertIn("won't run echo", out)
+        self.assertEqual(out.count("may only be used with: nas.local, 192.168.1.10"), 2)
+        self.assertRegex(out, r"\n\d{6}\n")
+        # tickets stop working when the run ends
+        self.assertEqual(self.app.engine.keeper.handle("made-up", {"action": "list"})[0], 403)
         self.assertFalse(any("hunter2" in l["text"] for l in t2["log"]))
         with open(os.path.join(self.app.engine.workspace(ops), "notes", "leak.md")) as f:
             self.assertNotIn("hunter2", f.read())
         self.assertEqual(self.call("/api/vault/reveal", {"id": sid})["value"], "hunter2-long-pw")
         actions = [l["action"] for l in self.call("/api/vault")["log"]]
-        self.assertIn("used", actions)
+        self.assertIn("used (sh)", actions)
         self.assertIn("allowed always", actions)
         # supervised agents are always asked
         self.call("/api/settings", {"access_default": "strict"})
         self.assertEqual(self.app.engine.secrets_for(self.app.store.role(ops["id"]), {"payload": {}}), [])
+
+    def test_vault_types_totp_and_expiry(self):
+        from lighthouse.vault import totp, scrub
+        self.assertEqual(totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", at=59, digits=8), "94287082")   # RFC 6238 test vector
+        self.call("/api/vault/secret", {"name": "GitHub", "type": "totp", "value": "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP"})
+        self.call("/api/vault/secret", {"name": "Bad seed", "type": "totp", "value": "not a seed!"}, expect=400)
+        self.call("/api/vault/secret", {"name": "Key", "type": "ssh_key", "value": "just text"}, expect=400)
+        soon = time.strftime("%Y-%m-%d", time.localtime(time.time() + 5 * 86400))
+        self.call("/api/vault/secret", {"name": "HA token", "type": "token", "value": "abcdefgh12345", "expires": soon})
+        self.assertEqual(self.call("/api/state")["setup"]["vault_expiring"], [["HA token", 5]])
+        got = {x["name"]: x for x in self.call("/api/vault")["secrets"]}
+        self.assertEqual(got["GitHub"]["type"], "totp")
+        self.assertNotIn("JBSWY3DPEHPK3PXP", json.dumps(got))
+        self.assertEqual(scrub("x 68756e746572322d6c6f6e672d7077 y", [("N", "hunter2-long-pw")]), "x [secret: N] y")
+
+    def test_local_requests_need_sign_in(self):
+        self.call("/api/setup/account", {"username": "malcolm", "password": "a good password"})
+        self.call("/api/vault", headers={"Authorization": ""}, expect=403)
+        self.call("/api/vault/reveal", {"id": "x"}, headers={"Authorization": ""}, expect=403)
 
     def test_vault_passphrase(self):
         self.call("/api/vault/secret", {"name": "Router", "value": "abcd-1234"})

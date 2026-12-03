@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""lh-keeper: ask Lighthouse's Dungeon Keeper to use a secret for you. You never see the value.
+
+  lh-keeper list
+      What you can use now, and what you may ask for.
+  lh-keeper run NAME [--stdin] [--env VAR] [--timeout SECONDS] -- COMMAND ARGS...
+      Runs the command with the secret filled in. In the command, use:
+        {SECRET} the password, token or key      {USER} the username
+        {TOTP}   the current two-factor code     {HOST} the secret's first host
+        {KEYFILE} a temporary file holding the key (deleted afterwards), e.g. ssh -i {KEYFILE}
+      --stdin   sends the secret to the command's input (e.g. docker login --password-stdin)
+      --env VAR puts the secret in an environment variable for the command (e.g. --env PGPASSWORD)
+  lh-keeper code NAME
+      The current two-factor code (only if the secret has a two-factor seed).
+"""
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    url, ticket = os.environ.get("LH_KEEPER_URL"), os.environ.get("LH_KEEPER_TICKET")
+    if not url or not ticket:
+        print("lh-keeper only works inside a Lighthouse task.", file=sys.stderr)
+        return 2
+    action, rest = argv[0], argv[1:]
+    body = {"action": action}
+    if action in ("run", "code"):
+        if not rest:
+            print(f"Usage: lh-keeper {action} NAME ...  (lh-keeper --help)", file=sys.stderr)
+            return 2
+        body["name"], rest = rest[0], rest[1:]
+    if action == "run":
+        if "--" not in rest:
+            print('Put the command after --, e.g.: lh-keeper run "NAS admin" -- ssh {USER}@nas.local uptime', file=sys.stderr)
+            return 2
+        i = rest.index("--")
+        opts, body["argv"] = rest[:i], rest[i + 1:]
+        while opts:
+            o = opts.pop(0)
+            if o == "--stdin":
+                body["stdin"] = True
+            elif o in ("--env", "--timeout") and opts:
+                body[o[2:]] = opts.pop(0)
+            else:
+                print(f"Unknown option {o}", file=sys.stderr)
+                return 2
+    req = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json", "X-Keeper-Ticket": ticket})
+    try:
+        with urllib.request.urlopen(req, timeout=int(body.get("timeout") or 300) + 30) as r:
+            res = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            res = json.loads(e.read())
+        except ValueError:
+            res = {"error": str(e)}
+        print("Dungeon Keeper: " + res.get("error", "no"), file=sys.stderr)
+        return 3
+    except OSError as e:
+        print(f"Couldn't reach the Dungeon Keeper: {e}", file=sys.stderr)
+        return 3
+    if action == "list":
+        def show(items):
+            return "\n".join(f"  - {x['name']} ({x['type']}" + (", has username" if x["username"] else "")
+                             + (", two-factor" if x["two_factor"] else "")
+                             + (f", only for {', '.join(x['hosts'])}" if x["hosts"] else "") + ")"
+                             + (f": {x['note']}" if x["note"] else "") for x in items) or "  (none)"
+        print("You can use now:\n" + show(res["ready"]) + "\nYou may ask for:\n" + show(res["ask_for"]))
+        return 0
+    out = res.get("output", "")
+    sys.stdout.write(out + ("" if out.endswith("\n") or not out else "\n"))
+    return int(res.get("code", 0))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
