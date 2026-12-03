@@ -207,7 +207,7 @@ function render() {
     const pct = r.budget > 0 ? Math.min(100, (r.spent / r.budget) * 100) : 0;
     const working = !!r.working_on;
     return `<div class="role-wrap"><button class="role-line" data-role="${r.id}" aria-describedby="role-more-${r.id}">
-        ${avatarImg(r)}<span class="role-name">${esc(r.name)}</span>${r.is_lead ? '<span class="lead-badge">LEAD</span>' : ''}
+        ${avatarImg(r)}<span class="role-name">${esc(r.name)}</span>${r.is_lead ? '<span class="lead-badge">LEAD</span>' : r.name.toLowerCase() === r.title.toLowerCase() ? '' : `<span class="job-badge" title="${esc(r.title)}">${esc(r.title.length > 14 ? r.title.slice(0, 13) + '…' : r.title)}</span>`}
         <span class="role-state ${working ? 'on' : ''}"><i aria-hidden="true"></i>${working ? 'Working' : 'Idle'}</span>
       </button>
       <div class="role-more" role="tooltip" id="role-more-${r.id}">
@@ -260,9 +260,33 @@ function render() {
   }).join('') || '<p class="muted small">Nothing is waiting for you.</p>';
   document.querySelectorAll('[data-note]').forEach((n) => { if (notes[n.dataset.note]) n.value = notes[n.dataset.note]; if (n.dataset.note === focused) n.focus(); });
 
+  drawBriefing();
   $('#skills').innerHTML = state.skills.slice(0, 12).map((s) => `<button class="skill" data-skill-role="${s.role_id}" data-skill="${esc(s.name)}">
       <span class="mono small">${esc(s.name.replace(/\.md$/, ''))}</span><span class="small muted">${esc(s.role)} · ${ago(s.mtime)}${s.about ? ' · ' + esc(s.about) : ''}</span></button>`).join('')
     || '<p class="muted small">Agents write down what they learn here as they finish tasks.</p>';
+}
+
+// Daily meeting: the Lead's briefing for you and the team.
+function drawBriefing() {
+  const s = state.setup, b = s.briefing;
+  const when = b ? new Date(b.at * 1000).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+  const first = b ? (b.text.split('\n').find((l) => l.trim().startsWith('-')) || '').replace(/^-\s*/, '') : '';
+  $('#briefing').innerHTML = s.meeting_busy ? `<p class="small">${esc(roleName((state.roles.find((r) => r.is_lead) || {}).id))} is holding the meeting…</p>${bar(null)}`
+    : b ? `<button class="briefing-open" data-briefing><span class="small muted">${esc(b.by)} · ${esc(when)}</span><span class="small">${esc(first)}</span><span class="small link">Read the briefing</span></button>`
+    : `<p class="small muted">${s.meeting_on ? `The Lead briefs everyone each day at ${esc(s.meeting_time)}, when there's news.` : 'Daily meetings are off (Settings › Team).'}</p>`;
+  if (s.meeting_error) $('#briefing').innerHTML += `<p class="small error">${esc(s.meeting_error)}</p>`;
+}
+async function showBriefings() {
+  const list = await api('/api/briefings');
+  openDetail = null; $('#detail').dataset.last = '';
+  $('#detail').innerHTML = `<h3>Daily briefings</h3><p class="small muted">Every agent reads the latest one before its next task.</p>
+    ${list.map((b) => `<h4>${esc(new Date(b.at * 1000).toLocaleString([], { weekday: 'long', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }))} · ${esc(b.by)}</h4>${briefingHtml(b.text)}`).join('') || '<p class="muted">No meetings yet.</p>'}
+    <div class="row end" style="margin-top:10px"><button class="primary" data-meet-now>Hold a meeting now</button></div>`;
+  if (!$('#detail-dialog').open) $('#detail-dialog').showModal();
+}
+// The briefing is simple markdown: "## headings" and "- points".
+function briefingHtml(text) {
+  return '<div class="briefing">' + esc(text).split('\n').map((l) => l.startsWith('## ') ? `<h5>${l.slice(3)}</h5>` : l.startsWith('- ') ? `<p class="pt">• ${l.slice(2)}</p>` : l.trim() ? `<p>${l}</p>` : '').join('') + '</div>';
 }
 
 // Task detail: the plain-English result first; the technical activity stays folded away.
@@ -593,7 +617,13 @@ function settingsSection(tab) {
       <td><select data-m="model" aria-label="Model for ${esc(r.name)}">${modelOptions(r.provider, r.model)}</select></td>
       <td>${backupCell(r)}</td></tr>`).join('')}
     </tbody></table>
-    <div class="row gap8" style="margin-top:8px"><button class="ghost" data-all-auto>Set everyone to Auto</button></div>`;
+    <div class="row gap8" style="margin-top:8px"><button class="ghost" data-all-auto>Set everyone to Auto</button></div>
+    <h4>Daily meeting</h4>
+    <p class="small muted">Once a day the Lead tells you and the whole team, at a high level, what everyone did, what it means for the others, what's stuck, and the plan. Every agent reads it before its next task. Days with no news are skipped.</p>
+    <div class="row gap8 wrap">
+      <label class="check"><input type="checkbox" id="s-meet-on" ${(pending.settings.meeting_on ?? s.meeting_on) ? 'checked' : ''}> Hold a daily meeting</label>
+      <label class="row gap6 small">at <input type="time" id="s-meet-time" value="${esc(pending.settings.meeting_time ?? s.meeting_time)}" class="note" style="width:auto"></label>
+    </div>`;
   if (tab === 'safety') return `<h4>Safety</h4>
     <div class="form">
       <label>Attempts before asking you <input type="number" id="s-attempts" min="1" max="10" value="${pending.settings.max_attempts ?? s.max_attempts}"></label>
@@ -843,6 +873,8 @@ document.addEventListener('change', async (ev) => {
 document.addEventListener('input', (ev) => {
   const id = ev.target.id;
   if (id === 's-attempts') pending.settings.max_attempts = +ev.target.value;
+  else if (id === 's-meet-on') pending.settings.meeting_on = ev.target.checked;
+  else if (id === 's-meet-time') pending.settings.meeting_time = ev.target.value;
   else if (id === 's-minutes') pending.settings.task_minutes = +ev.target.value;
   else if (/^s-c\d$/.test(id)) pending.settings.name_customs = readCustoms('s');
   else return;
@@ -903,6 +935,8 @@ document.addEventListener('click', async (ev) => {
     else if (d.role) openRoleForm(roleById(+d.role));
     else if (d.task) showDetail(+d.task);
     else if (d.tool) showTool(d.tool);
+    else if ('briefing' in d) showBriefings();
+    else if ('meetNow' in d) { el.disabled = true; await api('/api/meeting', {}); $('#detail-dialog').close(); lastJson = ''; refresh(); }
     else if (d.usageRefresh) { await api(`/api/usage/${d.usageRefresh}`, {}); lastJson = ''; refresh(); }
     else if (d.toolInstall || d.toolLogin || d.toolCancel) {
       const cli = d.toolInstall || d.toolLogin || d.toolCancel;

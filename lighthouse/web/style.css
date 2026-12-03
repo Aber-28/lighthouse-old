@@ -307,3 +307,10 @@ table.models select { width: 100%; min-height: 30px; padding: 3px 6px; border: v
 .role-wrap:hover .role-more, .role-line:focus-visible + .role-more { display: block; }
 @media (max-width: 900px) { .role-more { left: 0; top: calc(100% + 4px); width: 100%; } }
 .col-roles { max-width: 230px; }
+.job-badge { font-size: .68rem; font-weight: 700; text-transform: uppercase; letter-spacing: .03em; background: var(--tag); color: var(--tag-ink); border-radius: 4px; padding: 0 5px; white-space: nowrap; flex: none; }
+.lead-badge { flex: none; }
+.briefing-open { display: flex; flex-direction: column; gap: 3px; text-align: left; background: none; border: 0; padding: 0; cursor: pointer; white-space: normal; color: inherit; }
+.briefing-open .link { color: var(--accent); text-decoration: underline; }
+.briefing h5 { margin: 10px 0 3px; font-size: .9rem; }
+.briefing p { margin: 2px 0; }
+.briefing .pt { padding-left: 4px; }

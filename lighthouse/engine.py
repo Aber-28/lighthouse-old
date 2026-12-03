@@ -299,9 +299,101 @@ class Engine:
         while self.running:
             try:
                 self.tick()
+                self.meeting_due()
             except Exception:
                 traceback.print_exc()
             time.sleep(1)
+
+    def reset_time(self, provider):
+        """When an AI that hit its limit should be usable again: the real reset time if it reported one."""
+        u = providers.USAGE.get(provider) or {}
+        now = time.time()
+        times = [w["resets"] for w in (u.get("session"), u.get("week"))
+                 if w and w.get("resets") and w["resets"] > now and w.get("pct", 0) >= 90]
+        return min(times) if times else now + 3 * 3600
+
+    # Daily meeting: the Lead tells the whole team, at a high level, what everyone did and what it means.
+    def meeting_due(self):
+        if not self.store.get("meeting_on", True) or self.paused or getattr(self, "_meeting_busy", False):
+            return
+        at = self.store.get("meeting_time", "08:30")
+        now = time.localtime()
+        today = time.strftime("%Y-%m-%d", now)
+        if time.strftime("%H:%M", now) < at or self.store.get("meeting_last_day") == today:
+            return
+        self.store.set("meeting_last_day", today)
+        self.hold_meeting_later()
+
+    def hold_meeting_later(self, force=False):
+        if getattr(self, "_meeting_busy", False):
+            return
+        self._meeting_busy = True
+
+        def go():
+            try:
+                self.hold_meeting(force)
+            except Exception as e:
+                traceback.print_exc()
+                self.store.set("meeting_error", f"The meeting couldn't be held: {e}")
+            finally:
+                self._meeting_busy = False
+        threading.Thread(target=go, daemon=True).start()
+
+    def hold_meeting(self, force=False):
+        lead = self.store.lead()
+        if not lead:
+            return None
+        briefings = self.store.get("briefings", [])
+        since = briefings[-1]["at"] if briefings else time.time() - 86400
+        names = {r["id"]: f"{r['name']} ({r['title']})" for r in self.store.roles()}
+        recent = [t for t in self.store.tasks(400) if t["updated"] >= since and t["kind"] != "hire"]
+        waiting = [t for t in self.store.tasks(400) if t["status"] in ("queued", "needs_you", "active")]
+        if not recent and not force:
+            return None   # a quiet day: no meeting, no quota used
+        lines = []
+        for t in sorted(recent, key=lambda t: t["updated"]):
+            full = self.store.task(t["id"])
+            summary = (full["output"] or full["question"] or "").replace("\n", " ")[:300]
+            lines.append(f"- {names.get(t['role_id'], 'Someone')}: #{t['id']} {t['title']} [{t['status']}] {summary}")
+        todo = [f"- {names.get(t['role_id'], 'Someone')}: #{t['id']} {t['title']} [{t['status']}]" for t in waiting][:30]
+        prompt = f"""You are {lead['name']}, the Lead of a small AI team run by Lighthouse. Hold the daily team meeting.
+Write one short daily team briefing for the person and for every teammate. Everyone reads it before their
+next task, so they know what the others did.
+
+Work since the last meeting:
+{chr(10).join(lines[:60]) or '- (nothing finished)'}
+
+Still open:
+{chr(10).join(todo) or '- (nothing open)'}
+
+Use exactly these headings:
+## What the team did
+One line per teammate who worked: who did what, at a high level.
+## What it means for everyone
+How that work affects the others or the person's systems ("Ops changed the firewall, so the Developer should
+test remote access"). Skip anything that affects nobody.
+## Stuck or needs you
+## Today's plan
+Plain, simple English. No code, commands or file paths. Under 220 words. Reply with only the briefing."""
+        if os.environ.get("LIGHTHOUSE_MOCK") == "1":
+            text = ("## What the team did\n" + "\n".join(f"- {l[2:80]}" for l in lines[:5]) +
+                    "\n## What it means for everyone\n- Nothing affects anyone else.\n## Stuck or needs you\n- Nothing."
+                    "\n## Today's plan\n- Carry on with the open tasks.")
+        else:
+            import tempfile
+            provider, _ = self.pick_provider(lead)
+            with tempfile.TemporaryDirectory() as tmp:
+                out = runner(provider)(prompt, tmp, model=TIERS[provider]["medium"], access="readonly")
+            text = out["text"].strip()
+            text = text[text.index("##"):] if "##" in text else text
+        entry = {"at": time.time(), "by": lead["name"], "text": text[:4000]}
+        self.store.set("briefings", (briefings + [entry])[-14:])
+        self.store.set("meeting_error", "")
+        return entry
+
+    def latest_briefing(self):
+        b = self.store.get("briefings", [])
+        return b[-1] if b else None
 
     def tick(self):
         """Start the next queued task for every role that is free, and close projects whose work is all done."""
@@ -506,7 +598,7 @@ class Engine:
                 kind = classify(str(e))
                 other = OTHER[provider]
                 if kind == "limit":
-                    self.limited[provider] = time.time() + 3 * 3600
+                    self.limited[provider] = self.reset_time(provider)
                 if kind in ("limit", "auth") and other not in tried and providers.signin(other)["ok"] \
                         and not self.limited_now(other):
                     switched_note = (f"{NAMES[provider]} stopped ({'usage limit reached' if kind == 'limit' else 'sign-in problem'}), "
@@ -740,6 +832,10 @@ or, if it needs fixing, {{"state": "done", "verdict": "changes", "notes": "exact
         git = (f"\n- Your work is on its own copy (git branch {branch}) in this folder. Lighthouse saves it and a "
                "teammate reviews it before it joins the main version. Don't switch branches.") if branch else ""
         profile = f"\n# Your profile\n{role['profile'].strip()}\n" if role["profile"].strip() else ""
+        brief = self.latest_briefing()
+        if brief and time.time() - brief["at"] < 3 * 86400:
+            profile += (f"\n# Latest team briefing (from {brief['by']}, "
+                        f"{time.strftime('%a %d %b %H:%M', time.localtime(brief['at']))})\n{brief['text'][:1800]}\n")
         extra = (f"\n# From the person (always follow this)\n{role['extra'].strip()}\n" if role["extra"].strip() else "")
         return f"""You are {role['name']}, the {role['title']} in a small AI team run by Lighthouse. Your job: {role['job']}.
 This folder is your own workspace and is kept between tasks.

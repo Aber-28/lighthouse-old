@@ -108,7 +108,10 @@ class App:
                 "theme": s.get("theme", "harbour"), "themes": THEMES, "lan": self.lan,
                 "access_default": s.get("access_default", "cautious"),
                 "max_attempts": s.get("max_attempts", 3), "task_minutes": s.get("task_minutes", 30),
-                "rollback": s.get("rollback_note", "")}
+                "rollback": s.get("rollback_note", ""),
+                "meeting_on": s.get("meeting_on", True), "meeting_time": s.get("meeting_time", "08:30"),
+                "briefing": self.engine.latest_briefing(), "meeting_busy": getattr(self.engine, "_meeting_busy", False),
+                "meeting_error": s.get("meeting_error", "")}
 
     def check_usage(self, cli):
         """Runs a tiny request so the AI reports its current limits (uses a sliver of the quota)."""
@@ -248,6 +251,8 @@ def make_handler(app):
                     return self._send(404, {"error": "No such task"})
                 task["log"] = app.store.task_log(task["id"])
                 return self._send(200, task)
+            if url.path == "/api/briefings":
+                return self._send(200, list(reversed(app.store.get("briefings", []))))
             m = re.fullmatch(r"/avatars/(\d+)", url.path)
             if m:
                 from . import avatars
@@ -352,6 +357,9 @@ def make_handler(app):
             if m:
                 app.check_usage(m.group(1))
                 return self._send(200, {"ok": True})
+            if path == "/api/meeting":
+                e.hold_meeting_later(force=True)
+                return self._send(200, {"ok": True})
             if path == "/api/update/check":
                 return self._send(200, app.updater.check())
             if path == "/api/update/cancel":
@@ -380,6 +388,14 @@ def make_handler(app):
                             s.set(key, max(lo, min(hi, int(body[key]))))
                         except (TypeError, ValueError):
                             return self._send(400, {"error": "Use a whole number."})
+                if "meeting_on" in body:
+                    s.set("meeting_on", bool(body["meeting_on"]))
+                if "meeting_time" in body:
+                    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(body["meeting_time"])):
+                        return self._send(400, {"error": "Use a time like 08:30."})
+                    s.set("meeting_time", body["meeting_time"])
+                    if body["meeting_time"] > time.strftime("%H:%M"):
+                        s.set("meeting_last_day", "")   # a later time today: still hold today's meeting
                 if body.get("clear_rollback"):
                     s.set("rollback_note", "")
                 if body.get("access_default") in ("autonomous", "cautious", "strict"):

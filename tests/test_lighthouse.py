@@ -395,6 +395,33 @@ class LighthouseTest(unittest.TestCase):
         finally:
             avatars._get = old
 
+    def test_daily_meeting(self):
+        e = self.app.engine
+        self.assertIsNone(e.hold_meeting())                       # nothing happened yet: no meeting
+        tid = self.call("/api/tasks", {"title": "Summarise the logs", "role_id": self.role("Researcher")["id"]})["id"]
+        self.wait(tid, "done")
+        b = e.hold_meeting()
+        self.assertIn("## What the team did", b["text"])
+        self.assertIn("Summarise the logs", b["text"])
+        st = self.call("/api/state")["setup"]
+        self.assertEqual(st["briefing"]["text"], b["text"])
+        r = self.app.store.role(self.role("Ops")["id"])
+        self.assertIn("Latest team briefing", e.prompt(r, {"id": 9, "title": "x", "details": "", "answer": "", "question": ""}))
+        self.assertIsNone(e.hold_meeting())                       # no news since: skipped
+        self.assertTrue(e.hold_meeting(force=True))
+        self.call("/api/settings", {"meeting_time": "25:00"}, expect=400)
+        self.call("/api/settings", {"meeting_on": False, "meeting_time": "07:15"})
+        self.assertEqual((self.call("/api/state")["setup"]["meeting_on"], self.call("/api/state")["setup"]["meeting_time"]), (False, "07:15"))
+
+    def test_switch_back_at_real_reset(self):
+        from lighthouse import providers as pr
+        pr.USAGE.clear()
+        soon = time.time() + 1200
+        pr.note_usage("claude", {"pct": 100, "resets": soon}, {"pct": 40, "resets": time.time() + 86400 * 3})
+        self.assertAlmostEqual(self.app.engine.reset_time("claude"), soon, delta=1)
+        pr.USAGE.clear()
+        self.assertGreater(self.app.engine.reset_time("claude"), time.time() + 3 * 3600 - 5)
+
     def test_parse_blocks(self):
         text = 'Hi\n```lighthouse-task\n{"role":"Ops","title":"t"}\n```\n```lighthouse-status\n{"state":"done"}\n```'
         clean, handoffs, status = parse_blocks(text)
