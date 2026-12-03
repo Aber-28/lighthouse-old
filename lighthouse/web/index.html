@@ -76,13 +76,13 @@
       <button type="button" class="ghost" id="suggest-name" style="align-self:flex-end">Suggest names</button>
     </div>
     <div id="name-options" class="name-options" hidden></div>
+    <label>Job title <input name="title" required maxlength="40" placeholder="Network Engineer"></label>
     <div class="row">
-      <label>Job title <input name="title" required maxlength="40" placeholder="Network Engineer"></label>
+      <label>What they do <input name="job" maxlength="300" placeholder="Looks after the home network, VLANs and the firewall"></label>
       <button type="button" class="ghost" id="fill-agent" style="align-self:flex-end">Fill in for me</button>
     </div>
     <input type="hidden" name="profile">
     <p class="hint" id="fill-note" hidden></p>
-    <label>What they do <input name="job" maxlength="300" placeholder="Looks after the home network, VLANs and the firewall"></label>
     <div class="row">
       <label>AI <select name="provider"><option value="auto">Auto (whichever is free)</option><option value="claude">Claude Code</option><option value="codex">Codex</option></select></label>
       <label>Model <select name="model"></select></label>
