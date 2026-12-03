@@ -31,7 +31,7 @@ const ACCESS_ABOUT = {
   cautious: '<b>Cautious.</b> Gets on with normal work, small commands and quick scripts. Asks before anything destructive or any big change (installing software, changing settings, restarting services).',
   autonomous: '<b>Autonomous.</b> Works on its own. Asks only before something destructive, like deleting data or wiping a disk.',
 };
-const teamLevel = () => state.setup.access_default || 'cautious';
+const teamLevel = () => (typeof pending !== 'undefined' && pending.settings.access_default) || state.setup.access_default || 'cautious';
 const levelOf = (r) => r.access === 'inherit' ? teamLevel() : ({ full: 'autonomous', safe: 'cautious' }[r.access] || r.access);
 // The agent window's slider. "Same as the team" stores "inherit" and follows the team slider.
 function setAccess(value) {
@@ -94,7 +94,7 @@ async function refresh() {
 function applyLook(id) { document.documentElement.dataset.theme = id; }
 
 function draw() {
-  applyLook(!state.setup.done && wiz.look ? wiz.look : state.setup.theme);
+  applyLook(!state.setup.done && wiz.look ? wiz.look : ($('#settings-dialog').open && pending.settings.theme) || state.setup.theme);
   const wizardOn = !state.setup.done;
   $('#wizard').hidden = !wizardOn;
   $('#app').hidden = wizardOn;
@@ -553,6 +553,11 @@ function applyUpdateWatch(from = state.version) {
 
 // Settings
 let setNames = null;   // name themes being picked in Settings, not saved yet
+// Changes in Settings wait here until Save; Cancel throws them away.
+let pending = { settings: {}, models: {} };
+const isDirty = () => Object.keys(pending.settings).length > 0 || Object.keys(pending.models).length > 0 || setNames !== null;
+function markDirty() { const u = $('#unsaved'); if (u) u.hidden = !isDirty(); }
+const pendingRole = (r) => ({ ...r, ...(pending.models[r.id] || {}) });
 // Settings is split into sections, chosen from the list on the left.
 let settingsTab = 'team';
 const SECTIONS = [['team', 'Team'], ['safety', 'Safety'], ['names', 'Agent names'], ['look', 'Appearance'], ['ai', 'AI and sign-in'], ['account', 'Account'], ['updates', 'Updates']];
@@ -577,7 +582,7 @@ function settingsSection(tab) {
     <h4>Models</h4>
     <p class="small muted">Leave everything on Auto and Lighthouse chooses: the AI with the most quota left, and a lighter or stronger model depending on how hard each task is. Or pick yourself. The backup is used when the other AI takes over.</p>
     <table class="models"><thead><tr><th>Agent</th><th>AI</th><th>Model</th><th>Backup</th></tr></thead><tbody>
-    ${state.roles.map((r) => `<tr data-models-row="${r.id}"><td>${esc(r.name)}${r.name !== r.title ? `<br><span class="small muted">${esc(r.title)}</span>` : ''}</td>
+    ${state.roles.map(pendingRole).map((r) => `<tr data-models-row="${r.id}"><td>${esc(r.name)}${r.name !== r.title ? `<br><span class="small muted">${esc(r.title)}</span>` : ''}</td>
       <td>${aiSelect(r)}</td>
       <td><select data-m="model" aria-label="Model for ${esc(r.name)}">${modelOptions(r.provider, r.model)}</select></td>
       <td>${backupCell(r)}</td></tr>`).join('')}
@@ -585,11 +590,10 @@ function settingsSection(tab) {
     <div class="row gap8" style="margin-top:8px"><button class="ghost" data-all-auto>Set everyone to Auto</button></div>`;
   if (tab === 'safety') return `<h4>Safety</h4>
     <div class="form">
-      <label>Attempts before asking you <input type="number" id="s-attempts" min="1" max="10" value="${s.max_attempts}"></label>
+      <label>Attempts before asking you <input type="number" id="s-attempts" min="1" max="10" value="${pending.settings.max_attempts ?? s.max_attempts}"></label>
       <p class="hint">If a task fails, the agent tries again up to this many times. Then it asks you: try again, use a more capable model, or stop.</p>
-      <label>Longest a task may run (minutes) <input type="number" id="s-minutes" min="5" max="240" value="${s.task_minutes}"></label>
+      <label>Longest a task may run (minutes) <input type="number" id="s-minutes" min="5" max="240" value="${pending.settings.task_minutes ?? s.task_minutes}"></label>
       <p class="hint">An agent that runs longer, or keeps repeating the same step, is stopped and counts as a failed attempt.</p>
-      <div class="row end"><button class="primary" data-save-safety>Save</button></div>
     </div>
     <h4>Always on</h4>
     <ul class="small">
@@ -601,9 +605,9 @@ function settingsSection(tab) {
       <li>You're asked before a project grows past 30 tasks, or after 8 hand-offs in a row.</li>
     </ul>`;
   if (tab === 'names') return `<h4>Agent names</h4><p class="small muted">Now: ${esc(themeSummary(s.name_themes, s.name_customs))}. Pick as many as you like.</p>
-    ${nameGrid(s.themes, setNames ?? s.name_themes, s.name_customs, 'data-set-names', 's')}
-    <div class="row gap8 wrap" style="margin-top:8px"><button class="primary" data-save-names>Save</button><button class="ghost" data-rename>Save and rename everyone</button><span class="small muted">Save keeps current names; new agents use the themes.</span></div>`;
-  if (tab === 'look') return `<h4>Appearance</h4>${choiceGrid(LOOKS, s.theme, 'data-set-look')}`;
+    ${nameGrid(s.themes, setNames ?? s.name_themes, pending.settings.name_customs ?? s.name_customs, 'data-set-names', 's')}
+    <div class="row gap8 wrap" style="margin-top:8px"><button class="ghost" data-rename>Save and rename everyone now</button><span class="small muted">Saving keeps current names; new agents use the themes.</span></div>`;
+  if (tab === 'look') return `<h4>Appearance</h4>${choiceGrid(LOOKS, pending.settings.theme || s.theme, 'data-set-look')}`;
   if (tab === 'ai') return `<h4>AI and sign-in</h4><p class="small muted">Agents only ever use your own sign-in, never API keys.</p>
     ${Object.entries(state.providers).map(([k, p]) => `<div class="tool-row"><div><b>${esc(p.name)}</b><br><span class="small ${p.ok ? 'success' : 'muted'}">${p.ok ? '✓ signed in' : esc(p.text)}</span>
       ${p.usage ? `<br><span class="small muted">${p.usage.session ? `Session ${Math.round(p.usage.session.pct)}% used` : ''}${p.usage.week ? ` · Week ${Math.round(p.usage.week.pct)}% used` : ''}</span>` : ''}</div>
@@ -790,18 +794,28 @@ $('#role-form').elements.provider.addEventListener('change', () => {
 });
 $('#access-slider').addEventListener('input', (ev) => setAccess(ACCESS_STOPS[+ev.target.value]));
 $('#access-inherit').addEventListener('change', (ev) => setAccess(ev.target.checked ? 'inherit' : teamLevel()));
-document.addEventListener('change', async (ev) => {
+document.addEventListener('change', (ev) => {
   if (ev.target.id !== 'team-slider') return;
-  const v = ACCESS_STOPS[+ev.target.value];
-  state.setup.access_default = v; drawTeamAccess();
-  try { await api('/api/settings', { access_default: v }); lastJson = ''; refresh(); } catch (e) { alert(e.message); }
+  pending.settings.access_default = ACCESS_STOPS[+ev.target.value];
+  drawTeamAccess(); markDirty();
 });
 document.addEventListener('change', async (ev) => {
   const row = ev.target.closest('[data-models-row]');
   if (!row || !ev.target.dataset.m) return;
-  const id = +row.dataset.modelsRow, field = ev.target.dataset.m, body = { [field]: ev.target.value };
-  if (field === 'provider') { body.model = 'auto'; body.backup_model = 'auto'; }
-  try { await api(`/api/roles/${id}/models`, body); lastJson = ''; await refresh(); $('#settings').dataset.last = ''; renderSettings(); } catch (e) { alert(e.message); }
+  const id = +row.dataset.modelsRow, field = ev.target.dataset.m;
+  const p = (pending.models[id] ??= {});
+  p[field] = ev.target.value;
+  if (field === 'provider') { p.model = 'auto'; p.backup_model = 'auto'; }
+  $('#settings').dataset.last = ''; renderSettings(); markDirty();
+});
+// Safety numbers and your own name themes are remembered as you type.
+document.addEventListener('input', (ev) => {
+  const id = ev.target.id;
+  if (id === 's-attempts') pending.settings.max_attempts = +ev.target.value;
+  else if (id === 's-minutes') pending.settings.task_minutes = +ev.target.value;
+  else if (/^s-c\d$/.test(id)) pending.settings.name_customs = readCustoms('s');
+  else return;
+  markDirty();
 });
 document.addEventListener('input', (ev) => { if (ev.target.id === 'team-slider') $('#team-access-label').textContent = ACCESS[ACCESS_STOPS[+ev.target.value]]; });
 $('#role-tabs').addEventListener('click', (ev) => { const t = ev.target.closest('[data-tab]'); if (t) showTab(t.dataset.tab); });
@@ -846,20 +860,15 @@ document.addEventListener('click', async (ev) => {
     else if (el.id === 'open-update') { renderUpdate(); $('#update-dialog').showModal(); checkUpdate(); }
     else if ('updateCheck' in d) checkUpdate();
     else if ('updateApply' in d) { el.disabled = true; applyUpdate(); }
-    else if ('saveSafety' in d) {
-      await api('/api/settings', { max_attempts: +$('#s-attempts').value, task_minutes: +$('#s-minutes').value });
-      el.textContent = 'Saved ✓'; lastJson = ''; await refresh();
-    }
     else if (d.settingsTab) { settingsTab = d.settingsTab; $('#settings').dataset.last = ''; renderSettings(); }
     else if ('openUpdate' in d) { $('#settings-dialog').close(); $('#open-update').click(); }
     else if ('allAuto' in d) {
-      if (!confirm('Set every agent to Auto for the AI, the model and the backup?')) return;
-      for (const r of state.roles) await api(`/api/roles/${r.id}/models`, { provider: 'auto', model: 'auto', backup_model: 'auto' });
-      lastJson = ''; await refresh(); $('#settings').dataset.last = ''; renderSettings();
+      for (const r of state.roles) pending.models[r.id] = { provider: 'auto', model: 'auto', backup_model: 'auto' };
+      $('#settings').dataset.last = ''; renderSettings(); markDirty();
     }
     else if ('updateNow' in d) { el.disabled = true; await api('/api/update/apply', { force: true }); applyUpdateWatch(); }
     else if ('updateCancel' in d) { await api('/api/update/cancel', {}); lastJson = ''; await refresh(); renderUpdate(); }
-    else if (el.id === 'open-settings') { $('#settings').dataset.last = ''; renderSettings(); $('#settings-dialog').showModal(); }
+    else if (el.id === 'open-settings') { pending = { settings: {}, models: {} }; setNames = null; $('#settings').dataset.last = ''; renderSettings(); markDirty(); $('#settings-dialog').showModal(); }
     else if (d.role) openRoleForm(roleById(+d.role));
     else if (d.task) showDetail(+d.task);
     else if (d.tool) showTool(d.tool);
@@ -886,15 +895,13 @@ document.addEventListener('click', async (ev) => {
     else if (d.look) { wiz.look = d.look; applyLook(d.look); renderWizard(); }
     else if (d.team) { wiz.team = d.team; renderWizard(); }
     // settings
-    else if (d.setLook) { applyLook(d.setLook); await api('/api/settings', { theme: d.setLook }); await refresh(); }
-    else if (d.setNames) { setNames = toggleTheme(setNames ?? state.setup.name_themes, d.setNames); $('#settings').dataset.last = ''; renderSettings(); }
-    else if ('saveNames' in d) {
-      await api('/api/settings', { name_themes: setNames ?? state.setup.name_themes, name_customs: readCustoms('s') });
-      setNames = null; el.textContent = 'Saved ✓'; lastJson = ''; await refresh(); $('#settings').dataset.last = ''; renderSettings();
-    }
+    else if (d.setLook) { applyLook(d.setLook); pending.settings.theme = d.setLook; $('#settings').dataset.last = ''; renderSettings(); markDirty(); }
+    else if (d.setNames) { setNames = toggleTheme(setNames ?? state.setup.name_themes, d.setNames); $('#settings').dataset.last = ''; renderSettings(); markDirty(); }
     else if ('rename' in d) {
       el.disabled = true; el.textContent = 'Renaming…';
-      await api('/api/settings', { name_themes: setNames ?? state.setup.name_themes, name_customs: readCustoms('s'), rename: 'always' }); setNames = null;
+      pending.settings.name_customs = readCustoms('s');
+      await saveSettings();
+      await api('/api/settings', { rename: 'always', name_themes: state.setup.name_themes, name_customs: state.setup.name_customs });
       setTimeout(() => { el.disabled = false; el.textContent = 'Save and rename everyone'; lastJson = ''; refresh(); }, 4000);
     } else if ('saveAccount' in d) {
       const s = state.setup;
@@ -906,7 +913,34 @@ document.addEventListener('click', async (ev) => {
     else if ('rerun' in d) { await api('/api/settings', { done: false }); $('#settings-dialog').close(); wiz = freshWiz(); lastJson = ''; refresh(); }
   } catch (e) { alert(e.message); el.disabled = false; }
 });
-$('#settings-dialog').addEventListener('close', () => { $('#settings').dataset.last = ''; setNames = null; });
+async function saveSettings() {
+  const body = { ...pending.settings };
+  if (setNames !== null) body.name_themes = setNames;
+  if (body.name_themes && !body.name_customs) body.name_customs = state.setup.name_customs;
+  if (body.name_customs && !body.name_themes) body.name_themes = state.setup.name_themes;
+  if (Object.keys(body).length) await api('/api/settings', body);
+  for (const [id, m] of Object.entries(pending.models)) await api(`/api/roles/${id}/models`, m);
+  pending = { settings: {}, models: {} }; setNames = null;
+  lastJson = ''; await refresh(); $('#settings').dataset.last = ''; renderSettings(); markDirty();
+}
+function discardSettings() {
+  pending = { settings: {}, models: {} }; setNames = null;
+  applyLook(state.setup.theme); $('#settings').dataset.last = '';
+}
+$('#settings-save').addEventListener('click', async (ev) => {
+  const b = ev.currentTarget;
+  try { b.disabled = true; await saveSettings(); b.textContent = 'Saved ✓'; setTimeout(() => { b.textContent = 'Save'; }, 1500); }
+  catch (e) { alert(e.message); } finally { b.disabled = false; }
+});
+$('#settings-save-close').addEventListener('click', async () => {
+  try { await saveSettings(); $('#settings-dialog').close(); } catch (e) { alert(e.message); }
+});
+$('#settings-cancel').addEventListener('click', () => { discardSettings(); $('#settings-dialog').close(); });
+// Escape or closing another way: ask before throwing changes away.
+$('#settings-dialog').addEventListener('cancel', (ev) => {
+  if (isDirty() && !confirm('You have unsaved changes in Settings. Close without saving?')) ev.preventDefault();
+});
+$('#settings-dialog').addEventListener('close', () => { discardSettings(); });
 
 refresh();
 setInterval(refresh, 2000);

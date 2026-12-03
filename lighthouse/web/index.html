@@ -138,7 +138,12 @@
 
 <dialog id="settings-dialog">
   <div id="settings"></div>
-  <form method="dialog" class="row end"><button class="ghost">Close</button></form>
+  <div class="row settings-foot">
+    <span id="unsaved" class="small" hidden>Unsaved changes</span><span class="spacer"></span>
+    <button type="button" class="ghost" id="settings-cancel">Cancel</button>
+    <button type="button" class="ghost" id="settings-save">Save</button>
+    <button type="button" class="primary" id="settings-save-close">Save and close</button>
+  </div>
 </dialog>
 
 <dialog id="update-dialog">

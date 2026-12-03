@@ -283,3 +283,5 @@ table.models select { width: 100%; min-height: 30px; padding: 3px 6px; border: v
 @media (max-width: 640px) { .settings-layout { flex-direction: column; } .settings-nav { flex-direction: row; flex-wrap: wrap; position: static; } }
 #paused { border-color: var(--accent); }
 #paused p { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.settings-foot { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+#unsaved { color: var(--warn); font-weight: 600; }
