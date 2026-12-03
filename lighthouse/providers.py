@@ -26,8 +26,8 @@ API_KEY_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BE
                 "CLAUDE_CODE_USE_FOUNDRY", "OPENAI_API_KEY", "CODEX_API_KEY", "AZURE_OPENAI_API_KEY")
 
 SIGN_IN_HELP = {
-    "claude": "Sign in with your Claude account: run `claude` in a terminal and use /login (choose your Claude subscription, not the Console).",
-    "codex": "Sign in with your ChatGPT account: run `codex login` in a terminal.",
+    "claude": "Click \"Claude Code\" at the top of Lighthouse to sign in with your Claude subscription.",
+    "codex": "Click \"Codex\" at the top of Lighthouse to sign in with your ChatGPT account.",
 }
 
 
@@ -144,8 +144,7 @@ def _check_exit(code, stderr, name, text):
 def run_claude(prompt, cwd, model="", access="safe", session="", on_event=None, procs=None, key=None):
     exe = find("claude")
     if not exe:
-        raise ProviderError("Claude Code is not installed. Install it with: npm install -g @anthropic-ai/claude-code, "
-                            "then sign in by running `claude` and using /login.")
+        raise ProviderError("Claude Code is not installed. Click \"Claude Code: not installed\" at the top to install it.")
     st = signin("claude")
     if not st["ok"] and st["text"] != "could not check sign-in":
         _signin_cache.pop("claude", None)
@@ -207,7 +206,7 @@ FORCE_CHATGPT = ["-c", 'forced_login_method="chatgpt"']  # Codex setting: only a
 def run_codex(prompt, cwd, model="", access="safe", session="", on_event=None, procs=None, key=None):
     exe = find("codex")
     if not exe:
-        raise ProviderError("Codex is not installed. Install it with: npm install -g @openai/codex, then run `codex login`.")
+        raise ProviderError("Codex is not installed. Click \"Codex: not installed\" at the top to install it.")
     st = signin("codex")
     if not st["ok"]:
         _signin_cache.pop("codex", None)  # check again next time, in case you just signed in

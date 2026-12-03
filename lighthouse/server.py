@@ -13,6 +13,7 @@ from . import VERSION
 from .engine import Engine
 from .providers import CLI_NAMES, SIGN_IN_HELP, signin
 from .store import Store
+from .tools import Tools
 
 WEB = os.path.join(os.path.dirname(__file__), "web")
 STATIC = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
@@ -63,6 +64,7 @@ class App:
         self.token = access_token(home)
         self.store = Store(os.path.join(home, "lighthouse.db"))
         self.engine = Engine(self.store, home)
+        self.tools = Tools()
 
     def state(self):
         roles = self.store.roles()
@@ -76,13 +78,13 @@ class App:
             skills += own
         skills.sort(key=lambda s: -s["mtime"])
         return {"version": VERSION, "roles": roles, "tasks": self.store.tasks(), "skills": skills[:30],
-                "providers": {k: provider_info(k) for k in CLI_NAMES},
+                "providers": {k: {**provider_info(k), "job": self.tools.view(k)} for k in CLI_NAMES},
                 "running": list(busy)}
 
 
 INSTALL_HELP = {
-    "claude": "Install it with `npm install -g @anthropic-ai/claude-code`, run `claude` and /login with your Claude subscription, then run the Lighthouse installer again.",
-    "codex": "Install it with `npm install -g @openai/codex`, run `codex login` and sign in with ChatGPT, then run the Lighthouse installer again.",
+    "claude": "Click \"Claude Code\" at the top to install it and sign in with your Claude subscription.",
+    "codex": "Click \"Codex\" at the top to install it and sign in with your ChatGPT account.",
 }
 
 
@@ -203,6 +205,13 @@ def make_handler(app):
                 tid = s.add_task(title[:200], str(body.get("details", ""))[:20000], role["id"])
                 s.log(tid, "you", "Created")
                 return self._send(200, {"id": tid})
+            m = re.fullmatch(r"/api/tools/(claude|codex)/(install|login|code|cancel)", path)
+            if m:
+                cli, action = m.groups()
+                t = app.tools
+                ok, err = (t.install(cli) if action == "install" else t.login(cli) if action == "login"
+                           else t.send_code(cli, str(body.get("code", ""))[:500]) if action == "code" else t.cancel(cli))
+                return self._send(200 if ok else 400, {"ok": ok, "error": err})
             m = re.fullmatch(r"/api/tasks/(\d+)/(answer|cancel|retry)", path)
             if m:
                 tid, action = int(m.group(1)), m.group(2)

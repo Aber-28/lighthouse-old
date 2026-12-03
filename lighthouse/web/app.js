@@ -33,8 +33,12 @@ function roleName(id) { return (state.roles.find((r) => r.id === id) || {}).name
 function render() {
   $('#version').textContent = 'v' + state.version;
   const provs = Object.values(state.providers);
-  $('#providers').innerHTML = provs.map((p) =>
-    `<span class="pill ${p.ok ? 'ok' : 'missing'}">${esc(p.name)}: ${esc(p.text)}</span>`).join('');
+  $('#providers').innerHTML = Object.entries(state.providers).map(([k, p]) => {
+    const busy = p.job && p.job.status === 'running';
+    const label = busy ? (p.job.kind === 'install' ? 'installing…' : 'signing in…') : p.text;
+    return `<button class="pill ${p.ok ? 'ok' : 'missing'}" data-tool="${k}">${esc(p.name)}: ${esc(label)}</button>`;
+  }).join('');
+  if ($('#tool-dialog').open) renderTool();
   const problems = provs.filter((p) => !p.ok);
   $('#signin').hidden = !problems.length;
   $('#signin').innerHTML = problems.map((p) => `<p><b>${esc(p.name)} ${esc(p.text)}.</b> ${esc(p.help)}</p>`).join('')
@@ -117,6 +121,56 @@ async function showSkill(roleId, name) {
   if (!$('#detail-dialog').open) $('#detail-dialog').showModal();
 }
 
+// Installing and signing in Claude Code / Codex
+let openTool = null;
+const lastLine = (log) => (log || '').split(/\n|> /).map((l) => l.trim()).filter(Boolean).pop() || '';
+function renderTool() {
+  const p = state.providers[openTool];
+  if (!p) return;
+  const j = p.job;
+  const running = j && j.status === 'running';
+  const installed = p.text !== 'not installed';
+  let body = `<h3>${esc(p.name)}</h3><p><span class="pill ${p.ok ? 'ok' : 'missing'}">${esc(p.text)}</span></p>`;
+  if (running && j.kind === 'install') {
+    body += `<p>Installing for your user only (no admin rights needed). This usually takes a minute or two.</p>`;
+  } else if (running && j.kind === 'login') {
+    if (openTool === 'claude') {
+      body += j.url ? `<ol class="steps"><li><a class="button primary" href="${esc(j.url)}" target="_blank" rel="noopener">Open the Claude sign-in page</a></li>
+        <li>Sign in with your Claude account and approve. Use your Claude subscription, not the Console.</li>
+        <li>Copy the code it shows you and paste it here:</li></ol>
+        <div class="row gap8"><input id="tool-code" class="note" placeholder="Paste the code" aria-label="Sign-in code"><button class="primary" data-tool-code="claude">Finish sign-in</button></div>
+        ${lastLine(j.log) && !/paste code|visit:|^https/i.test(lastLine(j.log)) ? `<p class="small">${esc(lastLine(j.log))}</p>` : ''}`
+        : '<p>Starting the sign-in…</p>';
+    } else {
+      body += j.url || j.code ? `<ol class="steps"><li><a class="button primary" href="${esc(j.url || 'https://auth.openai.com/codex/device')}" target="_blank" rel="noopener">Open the ChatGPT sign-in page</a></li>
+        <li>Sign in with your ChatGPT account and enter this code:</li></ol>
+        <p class="device-code mono">${esc(j.code || 'see below')}</p><p class="small muted">This window updates by itself when you're done.</p>`
+        : '<p>Starting the sign-in…</p>';
+    }
+  } else if (j && j.status === 'failed') {
+    body += `<p class="error">${esc(j.error)}</p>`;
+  } else if (j && j.status === 'done' && j.kind === 'install' && installed && !p.ok) {
+    body += `<p>Installed. Now sign in so agents can use it.</p>`;
+  } else if (p.ok) {
+    body += `<p>Ready. Agents on ${esc(p.name)} run on your own sign-in.</p>`;
+  }
+  const buttons = running ? `<button class="ghost danger" data-tool-cancel="${openTool}">Cancel</button>`
+    : !installed ? `<button class="primary" data-tool-install="${openTool}">Install ${esc(p.name)}</button>`
+    : `<button class="${p.ok ? 'ghost' : 'primary'}" data-tool-login="${openTool}">${p.ok ? 'Sign in again' : 'Sign in'}</button>`;
+  body += `<div class="row gap8">${buttons}</div>`;
+  if (j && j.log) body += `<details ${running && j.kind === 'install' ? 'open' : ''}><summary class="small muted">Output</summary><pre class="tool-log">${esc(j.log)}</pre></details>`;
+  const box = $('#tool');
+  const typed = $('#tool-code')?.value || '';
+  if (box.dataset.last !== body) {
+    box.dataset.last = body; box.innerHTML = body;
+    if ($('#tool-code') && typed) $('#tool-code').value = typed;
+    const log = box.querySelector('.tool-log'); if (log) log.scrollTop = log.scrollHeight;
+  }
+}
+function showTool(cli) { openTool = cli; $('#tool').dataset.last = ''; renderTool(); if (!$('#tool-dialog').open) $('#tool-dialog').showModal(); }
+$('#tool-dialog').addEventListener('close', () => { openTool = null; });
+setInterval(() => { if (openTool) refresh(); }, 1000);
+
 // Forms
 function formError(form, msg) { const p = form.querySelector('.error'); p.textContent = msg || ''; p.hidden = !msg; }
 
@@ -173,6 +227,20 @@ document.addEventListener('click', async (ev) => {
     else if (el.id === 'new-role') openRoleForm();
     else if (d.role) openRoleForm(state.roles.find((r) => r.id === +d.role));
     else if (d.task) showDetail(+d.task);
+    else if (d.tool) showTool(d.tool);
+    else if (d.toolInstall || d.toolLogin || d.toolCancel) {
+      const cli = d.toolInstall || d.toolLogin || d.toolCancel;
+      el.disabled = true;
+      await api(`/api/tools/${cli}/${d.toolInstall ? 'install' : d.toolLogin ? 'login' : 'cancel'}`, {});
+      await refresh();
+    } else if (d.toolCode) {
+      const code = $('#tool-code').value.trim();
+      if (!code) return;
+      el.disabled = true;
+      await api(`/api/tools/${d.toolCode}/code`, { code });
+      $('#tool').innerHTML += '<p class="muted">Checking the code…</p>';
+      await refresh();
+    }
     else if (d.skill) showSkill(+d.skillRole, d.skill);
     else if (d.approve || d.decline) {
       const id = +(d.approve || d.decline);

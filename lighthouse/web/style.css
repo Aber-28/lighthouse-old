@@ -31,7 +31,9 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .mark { display: block; border-radius: 9px; }
 .brand h1 { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: -0.01em; }
 .providers { display: flex; gap: 6px; flex: 1; }
-.pill { font-size: 12px; padding: 3px 10px; border-radius: 99px; border: 1px solid var(--line2); }
+.pill { font-size: 12px; padding: 3px 10px; border-radius: 99px; border: 1px solid var(--line2); background: none; }
+button.pill { cursor: pointer; min-height: 30px; }
+button.pill:hover { filter: brightness(0.95); }
 .pill.ok { background: var(--tag); color: var(--tag-ink); border-color: transparent; }
 .pill.missing { color: var(--bad); }
 .actions { display: flex; gap: 8px; }
@@ -100,3 +102,11 @@ dialog::backdrop { background: rgba(0, 0, 0, .35); }
 .signin h1 { margin: 0; font-size: 26px; }
 .signin .form { width: 100%; text-align: left; }
 .signin code { font-family: ui-monospace, Menlo, monospace; }
+a.button { display: inline-flex; align-items: center; text-decoration: none; min-height: 44px; padding: 0 16px; border-radius: 8px; }
+a.button.primary { background: var(--accent); color: var(--accent-ink); font-weight: 550; }
+.steps { padding-left: 20px; display: flex; flex-direction: column; gap: 10px; }
+.device-code { font-size: 28px; font-weight: 600; letter-spacing: .08em; margin: 4px 0; }
+.tool-log { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--sunk); padding: 10px; border-radius: 8px; font: 12px/1.45 ui-monospace, Menlo, monospace; max-height: 220px; overflow: auto; }
+#tool h3 { margin: 0 0 8px; font-size: 18px; }
+button { white-space: nowrap; }
+.task, .card, .skill { white-space: normal; }
