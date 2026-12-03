@@ -82,6 +82,10 @@ def extra_blocks(text):
     return route, facts
 
 
+APPROVAL_WORDS = re.compile(r"\b(may i|can i go ahead|shall i|should i|ok to|okay to|approve|go ahead|proceed|"
+                            r"allow me|is it ok|is that ok|permission)\b", re.I)
+
+
 # Three access levels, set per agent with a slider. Older versions used "full" and "safe".
 LEVELS = {"strict": "Supervised", "cautious": "Cautious", "autonomous": "Autonomous"}
 OLD_LEVELS = {"full": "autonomous", "safe": "cautious"}
@@ -698,7 +702,10 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
             self.store.log(tid, "ask", keeper_q[0])
         elif state in ("needs-you", "needs_you", "blocked"):
             q = (status.get("question") or status.get("reason") or "The agent needs your input.").strip()
-            self.store.update_task(tid, status="needs_you", question=q, **fields)
+            kind = status.get("kind") if status.get("kind") in ("question", "approval") else \
+                ("approval" if APPROVAL_WORDS.search(q) else "question")
+            payload = dict(self.store.task(tid)["payload"], ask_kind=kind)
+            self.store.update_task(tid, status="needs_you", question=q, payload=payload, **fields)
             self.store.log(tid, "ask", q)
         elif branch and gitops.diff(ws, branch)[1].strip():
             self.store.update_task(tid, question="", **fields)
@@ -1187,6 +1194,11 @@ Read any that fit before you start, and follow them.
 {history}
 # Rules
 - {safety}{git}
+- You can run commands on this Linux computer yourself: a shell, ssh, curl, scripts, and its network. Do the
+  work yourself. Never ask the person to do it for you: no "send me a screenshot", "paste the output", "run this
+  command" or "look it up", for anything you could check yourself. Ask only for what you can't get on your own:
+  an address, which machine, a decision, or a login. For a login, ask for it to go in the vault (a
+  lighthouse-secret block), for example "the Proxmox address, and an API token or SSH login for it in the vault".
 - Be useful, not helpless. Before you start, check what you know: your profile, what the team knows about the
   setup (above), your skills and notes, and `lh-keeper list` for logins you can use. If you still lack something
   essential (an address, which machine, a login, a choice only the person can make), ask them: status needs-you
@@ -1222,8 +1234,9 @@ Read any that fit before you start, and follow them.
 ```lighthouse-status
 {{"state": "done"}}
 ```
-  Use {{"state": "needs-you", "question": "..."}} (a plain-English question) when you need their decision or
-  approval to continue.
+  Use {{"state": "needs-you", "kind": "question", "question": "..."}} when you need information from them
+  (they type an answer), or {{"state": "needs-you", "kind": "approval", "question": "..."}} when you need their OK
+  to do something (they approve or decline).
 """
 
     def resume_prompt(self, task):
@@ -1295,8 +1308,13 @@ short summary and one lighthouse-status block."""
         if approve and "lighthouse" in task["question"].lower():
             self.store.update_task(task_id, payload=dict(task["payload"], self_ok=True))
             task = self.store.task(task_id)
-        text = ("Approved." if approve else "Declined. Do not do it; wrap up or suggest another way.") \
-            + (f" {note.strip()}" if note.strip() else "")
+        if choice == "reply":   # an answer to a question (not an approval: it never unlocks full access)
+            if not note.strip():
+                raise ValueError("Type your answer first.")
+            text = f"Answer: {note.strip()}"
+        else:
+            text = ("Approved." if approve else "Declined. Do not do it; wrap up or suggest another way.") \
+                + (f" {note.strip()}" if note.strip() else "")
         self.store.log(task_id, "you", text)
         if task["kind"] == "hire":
             if approve:

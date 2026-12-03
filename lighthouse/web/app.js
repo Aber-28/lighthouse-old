@@ -371,6 +371,12 @@ function render() {
       <div class="row gap6 wrap"><button class="primary grow" data-choice="retry" data-answer="${t.id}">Try again</button>
         <button class="ghost grow" data-choice="stronger" data-answer="${t.id}">More capable model</button>
         <button class="ghost danger" data-choice="stop" data-answer="${t.id}">Stop</button></div></div>`;
+    if (t.kind === 'work' && t.payload?.ask_kind === 'question') return `<div class="card ask" data-ask="${t.id}">
+      <div class="small muted">#${t.id} · ${esc(roleName(t.role_id))} · ${esc(t.title)}</div>
+      <div class="question md">${md(t.question)}</div>
+      <textarea class="note" rows="2" data-note="${t.id}" placeholder="Your answer" aria-label="Your answer to task ${t.id}"></textarea>
+      <div class="row gap8"><button class="primary grow" data-reply="${t.id}">Send answer</button><button class="ghost" data-decline="${t.id}" title="Tell them to do without it">Skip</button></div>
+    </div>`;
     const [yes, no] = t.kind === 'hire' ? ['Hire', "Don't hire"] : t.payload?.merge ? ['Add it', 'Keep aside'] : ['Approve', 'Decline'];
     return `<div class="card ask">
       <div class="small muted">#${t.id} · ${esc(roleName(t.role_id))}${t.kind === 'hire' ? '' : ' · ' + esc(t.title)}</div>
@@ -1288,6 +1294,13 @@ document.addEventListener('click', async (ev) => {
       if (d.pchoice === 'deny' && !confirm('Turn the plan down? The project is cancelled.')) return;
       el.disabled = true;
       await api(`/api/tasks/${d.answer}/answer`, { choice: d.pchoice, approve: !['deny', 'cancel'].includes(d.pchoice), note });
+      lastJson = ''; await refresh();
+    }
+    else if (d.reply) {
+      const box = document.querySelector(`[data-note="${d.reply}"]`), note = box?.value.trim() || '';
+      if (!note) { box.focus(); box.placeholder = 'Type your answer first'; return; }
+      el.disabled = true;
+      await api(`/api/tasks/${d.reply}/answer`, { choice: 'reply', approve: true, note });
       lastJson = ''; await refresh();
     }
     else if (d.chatSend) {

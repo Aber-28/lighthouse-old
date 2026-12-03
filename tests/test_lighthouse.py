@@ -93,6 +93,15 @@ class LighthouseTest(unittest.TestCase):
         t = self.wait(tid, "done", secs=10)   # then the answer comes back on the task you made
         self.assertEqual(t["output"], "Here is the answer: the script is written.")
 
+    def test_question_gets_a_typed_answer(self):
+        tid = self.call("/api/tasks", {"title": "ask-me where it is", "role_id": self.role("Ops")["id"]})["id"]
+        t = self.wait(tid, "needs_you")
+        self.assertEqual(t["payload"]["ask_kind"], "question")
+        self.call(f"/api/tasks/{tid}/answer", {"choice": "reply", "approve": True}, expect=400)   # needs an answer
+        self.call(f"/api/tasks/{tid}/answer", {"choice": "reply", "approve": True, "note": "pve1 at 192.168.1.5"})
+        t = self.wait(tid, "done")
+        self.assertTrue(any(l["text"] == "Answer: pve1 at 192.168.1.5" for l in t["log"]))
+
     def test_route_keeps_the_same_task(self):
         tid = self.call("/api/tasks", {"title": "route-me: disk space", "role_id": self.role("Researcher")["id"]})["id"]
         t = self.wait(tid, "done", secs=10)
