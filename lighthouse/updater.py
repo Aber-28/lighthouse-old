@@ -100,7 +100,10 @@ class Updater:
             if store is not None:
                 backup_db(store)
             try:
+                before = _git("rev-parse", "HEAD")
                 _git("pull", "--ff-only", "--quiet", timeout=180)
+                if store is not None:   # lets the starter go back to this version if the new one won't start
+                    mark_update(os.path.dirname(store.path), before, VERSION)
             except (RuntimeError, subprocess.TimeoutExpired) as e:
                 self.info["status"] = "idle"
                 engine.paused = ""
@@ -112,6 +115,34 @@ class Updater:
             except OSError:
                 pass
         threading.Thread(target=restart, daemon=True).start()
+
+
+def mark_update(home, before, version):
+    import json
+    with open(os.path.join(home, "update.json"), "w") as f:
+        json.dump({"from": before, "from_version": version, "starts": 0, "at": time.time()}, f)
+
+
+def confirm_started(home, store, after=30):
+    """Called once Lighthouse is up: after it has run fine for a while, the update counts as good."""
+    import json
+
+    def check():
+        time.sleep(after)
+        path = os.path.join(home, "update.json")
+        if os.path.exists(path):
+            os.remove(path)
+        rb = os.path.join(home, "rolled-back.json")
+        if os.path.exists(rb):
+            try:
+                with open(rb) as f:
+                    info = json.load(f)
+                store.set("rollback_note", f"An update didn't start properly, so Lighthouse went back to version "
+                                           f"{info.get('from_version', 'before')}. Your data is safe.")
+            except (OSError, ValueError):
+                pass
+            os.remove(rb)
+    threading.Thread(target=check, daemon=True).start()
 
 
 def backup_db(store, keep=5):

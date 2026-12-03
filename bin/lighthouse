@@ -2,7 +2,37 @@
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+
+
+def rollback_if_broken():
+    """Guardrail: if a new version keeps failing to start, go back to the version that worked."""
+    import json
+    import subprocess
+    home = os.environ.get("LIGHTHOUSE_HOME") or os.path.expanduser("~/.lighthouse")
+    path = os.path.join(home, "update.json")
+    if not os.path.exists(path):
+        return
+    try:
+        with open(path) as f:
+            info = json.load(f)
+        info["starts"] = info.get("starts", 0) + 1
+        if info["starts"] <= 3:
+            with open(path, "w") as f:
+                json.dump(info, f)
+            return
+        subprocess.run(["git", "-C", REPO, "reset", "--hard", "-q", info["from"]], check=True)
+        os.replace(path, os.path.join(home, "rolled-back.json"))
+        print(f"The new version kept failing to start, so Lighthouse went back to {info.get('from_version')}.",
+              file=sys.stderr)
+    except Exception as e:  # never stop Lighthouse from starting because of this check
+        print(f"Rollback check skipped: {e}", file=sys.stderr)
+
+
+if len(sys.argv) < 2 or sys.argv[1] in ("start", "--lan", "--port", "--local-only"):
+    rollback_if_broken()
+
+sys.path.insert(0, REPO)
 from lighthouse.cli import main  # noqa: E402
 
 sys.exit(main())

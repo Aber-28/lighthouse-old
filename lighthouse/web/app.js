@@ -187,6 +187,7 @@ function render() {
   $('#version').textContent = 'v' + state.version;
   drawTeamAccess();
   $('#update-dot').hidden = !state.update?.available;
+  if (state.setup.rollback && !$('#paused').dataset.rollbackShown) { $('#paused').dataset.rollbackShown = 1; alert(state.setup.rollback); api('/api/settings', { clear_rollback: true }).catch(() => {}); }
   const waitingUpdate = state.update?.status === 'waiting';
   $('#paused').hidden = !waitingUpdate;
   $('#paused').innerHTML = waitingUpdate ? `<p><b>An update is waiting</b> for ${state.update.waiting_for || ''} running task${state.update.waiting_for === 1 ? '' : 's'} to finish. New tasks wait until it's installed. <button class="ghost" data-update-cancel>Cancel update</button></p>` : '';
@@ -237,6 +238,12 @@ function render() {
   const focused = document.activeElement?.dataset?.note;
   const waiting = state.tasks.filter((t) => t.status === 'needs_you');
   $('#approvals').innerHTML = waiting.map((t) => {
+    if (t.payload?.retry_ask) return `<div class="card ask">
+      <div class="small muted">#${t.id} · ${esc(roleName(t.role_id))} · ${esc(t.title)}</div>
+      <div class="question">${esc(t.question)}</div>
+      <div class="row gap6 wrap"><button class="primary grow" data-choice="retry" data-answer="${t.id}">Try again</button>
+        <button class="ghost grow" data-choice="stronger" data-answer="${t.id}">More capable model</button>
+        <button class="ghost danger" data-choice="stop" data-answer="${t.id}">Stop</button></div></div>`;
     const [yes, no] = t.kind === 'hire' ? ['Hire', "Don't hire"] : t.payload?.merge ? ['Add it', 'Keep aside'] : ['Approve', 'Decline'];
     return `<div class="card ask">
       <div class="small muted">#${t.id} · ${esc(roleName(t.role_id))}${t.kind === 'hire' ? '' : ' · ' + esc(t.title)}</div>
@@ -548,7 +555,7 @@ function applyUpdateWatch(from = state.version) {
 let setNames = null;   // name themes being picked in Settings, not saved yet
 // Settings is split into sections, chosen from the list on the left.
 let settingsTab = 'team';
-const SECTIONS = [['team', 'Team'], ['names', 'Agent names'], ['look', 'Appearance'], ['ai', 'AI and sign-in'], ['account', 'Account'], ['updates', 'Updates']];
+const SECTIONS = [['team', 'Team'], ['safety', 'Safety'], ['names', 'Agent names'], ['look', 'Appearance'], ['ai', 'AI and sign-in'], ['account', 'Account'], ['updates', 'Updates']];
 function aiSelect(r) {
   return `<select data-m="provider" aria-label="AI for ${esc(r.name)}">${[['auto', 'Auto'], ['claude', 'Claude Code'], ['codex', 'Codex']]
     .map(([k, l]) => `<option value="${k}" ${r.provider === k ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
@@ -576,6 +583,23 @@ function settingsSection(tab) {
       <td>${backupCell(r)}</td></tr>`).join('')}
     </tbody></table>
     <div class="row gap8" style="margin-top:8px"><button class="ghost" data-all-auto>Set everyone to Auto</button></div>`;
+  if (tab === 'safety') return `<h4>Safety</h4>
+    <div class="form">
+      <label>Attempts before asking you <input type="number" id="s-attempts" min="1" max="10" value="${s.max_attempts}"></label>
+      <p class="hint">If a task fails, the agent tries again up to this many times. Then it asks you: try again, use a more capable model, or stop.</p>
+      <label>Longest a task may run (minutes) <input type="number" id="s-minutes" min="5" max="240" value="${s.task_minutes}"></label>
+      <p class="hint">An agent that runs longer, or keeps repeating the same step, is stopped and counts as a failed attempt.</p>
+      <div class="row end"><button class="primary" data-save-safety>Save</button></div>
+    </div>
+    <h4>Always on</h4>
+    <ul class="small">
+      <li>Agents leave Lighthouse itself alone (its program, data and service). If one changes Lighthouse's files without your approval, the change is undone.</li>
+      <li>Before every update your data is backed up. If a new version won't start, Lighthouse goes back to the one that worked.</li>
+      <li>Updates wait for running tasks to finish, and no new tasks start meanwhile.</li>
+      <li>Sign-in locks for 15 minutes after 5 wrong passwords from one device.</li>
+      <li>An AI whose session or weekly limit is used up gets no new work until it resets.</li>
+      <li>You're asked before a project grows past 30 tasks, or after 8 hand-offs in a row.</li>
+    </ul>`;
   if (tab === 'names') return `<h4>Agent names</h4><p class="small muted">Now: ${esc(themeSummary(s.name_themes, s.name_customs))}. Pick as many as you like.</p>
     ${nameGrid(s.themes, setNames ?? s.name_themes, s.name_customs, 'data-set-names', 's')}
     <div class="row gap8 wrap" style="margin-top:8px"><button class="primary" data-save-names>Save</button><button class="ghost" data-rename>Save and rename everyone</button><span class="small muted">Save keeps current names; new agents use the themes.</span></div>`;
@@ -793,6 +817,10 @@ document.addEventListener('click', async (ev) => {
     else if (el.id === 'open-update') { renderUpdate(); $('#update-dialog').showModal(); checkUpdate(); }
     else if ('updateCheck' in d) checkUpdate();
     else if ('updateApply' in d) { el.disabled = true; applyUpdate(); }
+    else if ('saveSafety' in d) {
+      await api('/api/settings', { max_attempts: +$('#s-attempts').value, task_minutes: +$('#s-minutes').value });
+      el.textContent = 'Saved ✓'; lastJson = ''; await refresh();
+    }
     else if (d.settingsTab) { settingsTab = d.settingsTab; $('#settings').dataset.last = ''; renderSettings(); }
     else if ('openUpdate' in d) { $('#settings-dialog').close(); $('#open-update').click(); }
     else if ('allAuto' in d) {
@@ -814,6 +842,7 @@ document.addEventListener('click', async (ev) => {
       await refresh();
     }
     else if (d.skill) showSkill(+d.skillRole, d.skill);
+    else if (d.choice) { el.disabled = true; await api(`/api/tasks/${d.answer}/answer`, { choice: d.choice, approve: d.choice !== 'stop' }); refresh(); }
     else if (d.approve || d.decline) {
       const id = +(d.approve || d.decline);
       const note = document.querySelector(`[data-note="${id}"]`)?.value || '';

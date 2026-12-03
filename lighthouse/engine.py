@@ -129,6 +129,7 @@ class Engine:
         self.lock = threading.Lock()
         self.running = False
         self.paused = ""    # when set (the reason), no new tasks start; running ones finish
+        self.stuck = {}     # task_id -> why it was stopped
         self.retry_pause = 10
 
     # Folders
@@ -164,6 +165,8 @@ class Engine:
 
     def model_for(self, role, task, provider):
         """The model for this run: the agent's own, its backup when the other AI takes over, or an automatic pick."""
+        if task["payload"].get("stronger"):
+            return TIERS[provider]["hard"]
         if role["provider"] == "auto":   # Auto AI: the model setting is a tier that works on either AI
             tier = {"best": "hard", "balanced": "medium", "fast": "simple"}.get(role["model"])
             if tier:
@@ -259,6 +262,7 @@ class Engine:
     # Loop
     def start(self):
         self.store.reset_running()
+        self.protect_baseline()
         self.running = True
         threading.Thread(target=self._loop, daemon=True).start()
 
@@ -280,6 +284,7 @@ class Engine:
                 self.store.log(p["id"], "done", f"Project finished: {done} of {len(kids)} tasks done")
         if self.paused:
             return
+        providers.TIMEOUT = max(5, int(self.store.get("task_minutes", 30))) * 60
         for role in self.store.roles():
             with self.lock:
                 if role["id"] in self.busy:
@@ -295,13 +300,82 @@ class Engine:
         try:
             self.run_task(role, task)
         except ProviderError as e:
-            self._fail(task["id"], str(e))
+            self.handle_failure(task, self.stuck.pop(task["id"], "") or str(e))
         except Exception as e:
             traceback.print_exc()
             self._fail(task["id"], f"Something went wrong inside Lighthouse: {e}")
         finally:
+            self.stuck.pop(task["id"], None)
+            self.guard_self(task)
             with self.lock:
                 self.busy.pop(role["id"], None)
+
+    def handle_failure(self, task, msg):
+        """Guardrail: try again a few times, then ask you: try again, use a stronger model, or stop."""
+        now = self.store.task(task["id"])
+        if not now or now["status"] == "failed":   # cancelled
+            return
+        low = msg.lower()
+        if "not installed" in low or "sign in" in low or "usage limit" in low:
+            return self._fail(task["id"], msg)     # trying again won't help
+        attempts = int(now["payload"].get("attempts", 0)) + 1
+        limit = max(1, int(self.store.get("max_attempts", 3)))
+        payload = dict(now["payload"], attempts=attempts, last_error=msg[:500])
+        if attempts < limit:
+            self.store.update_task(task["id"], status="queued", payload=payload, session="", answer="")
+            self.store.log(task["id"], "retry", f"Attempt {attempts} of {limit} didn't work ({msg[:200]}). Trying again.")
+            return
+        q = (f"This task didn't work after {attempts} {'try' if attempts == 1 else 'tries'}. The last problem: {msg[:300]} "
+             "Try again, try again with a more capable model, or stop?")
+        payload["retry_ask"] = True
+        self.store.update_task(task["id"], status="needs_you", question=q, payload=payload, output=msg)
+        self.store.log(task["id"], "ask", q)
+
+    def watch(self, tid):
+        """Logs an agent's activity, and stops it if it keeps repeating the same step (stuck in a loop)."""
+        recent = []
+
+        def on_event(kind, text):
+            self.store.log(tid, kind, text)
+            if kind != "tool":
+                return
+            recent.append(text)
+            del recent[:-12]
+            if recent.count(text) >= self.LOOP_LIMIT and tid not in self.stuck:
+                self.stuck[tid] = f"The agent got stuck repeating the same step ({text[:120]}), so it was stopped."
+                self.store.log(tid, "stuck", self.stuck[tid])
+                proc = self.procs.get(tid)
+                if proc:
+                    try:
+                        os.killpg(proc.pid, 9)
+                    except OSError:
+                        proc.kill()
+        return on_event
+
+    LOOP_LIMIT = 6
+
+    # Guardrail: agents leave Lighthouse itself alone unless you approved the change
+    def protect_baseline(self):
+        from .updater import REPO_DIR
+        self.repo_dir = REPO_DIR
+        self.protect = False
+        if os.path.isdir(os.path.join(REPO_DIR, ".git")) and gitops.available():
+            status = gitops.git(REPO_DIR, "status", "--porcelain", check=False)
+            self.protect = not status.strip()   # a copy with local edits (development) is left as it is
+
+    def guard_self(self, task):
+        if not getattr(self, "protect", False):
+            return
+        status = gitops.git(self.repo_dir, "status", "--porcelain", check=False).strip()
+        if not status:
+            return
+        current = self.store.task(task["id"]) or task
+        if current["payload"].get("self_ok"):
+            self.store.log(task["id"], "self", "Changes to Lighthouse's own files were kept (you approved them)")
+            return
+        gitops.git(self.repo_dir, "checkout", "--", ".", check=False)
+        gitops.git(self.repo_dir, "clean", "-fdq", check=False)
+        self.store.log(task["id"], "self", "An agent changed Lighthouse's own files without your approval, so the changes were undone")
 
     def _fail(self, tid, msg):
         self.store.log(tid, "error", msg)
@@ -395,7 +469,7 @@ class Engine:
                 result = runner(provider)(
                     prompt, ws, model=self.model_for(role, task, provider), access=access,
                     session=task["session"] if resuming else "",
-                    on_event=lambda kind, text: self.store.log(tid, kind, text), procs=self.procs, key=tid)
+                    on_event=self.watch(tid), procs=self.procs, key=tid)
                 break
             except ProviderError as e:
                 if self.store.task(tid)["status"] == "failed":  # cancelled
@@ -418,6 +492,8 @@ class Engine:
                 raise ProviderError(self.plain_error(kind, provider, str(e)))
         if result is None:
             raise ProviderError("The AI could not finish this task. Try again later.")
+        if tid in self.stuck:
+            raise ProviderError(self.stuck[tid])
 
         if self.store.task(tid)["status"] == "failed":  # cancelled while running
             return
@@ -624,6 +700,9 @@ or, if it needs fixing, {{"state": "done", "verdict": "changes", "notes": "exact
 ```
 - Keep the team small. Hire only when it clearly helps.
 """
+        self_dir = getattr(self, "repo_dir", "the Lighthouse program folder")
+        if task.get("payload", {}).get("last_error"):
+            history += f"\nThe last attempt at this task failed: {task['payload']['last_error']}\nTry a different approach.\n"
         project_note = ("# This is a project\nPlan it: break it into clear tasks and hand each one to the teammate who fits "
                         "best (hire if nobody fits). Do small parts yourself only. Keep the plan in your handover note. "
                         "In your summary, tell the person the plan in a few plain lines.\n\n"
@@ -647,6 +726,9 @@ Read any that fit before you start, and follow them.
 {history}
 # Rules
 - {safety}{git}
+- Never change, stop or restart Lighthouse itself: its program folder ({self_dir}), its data folder ({self.home})
+  apart from your own workspace, or the lighthouse service. If you truly need to (for example to fix a bug in
+  Lighthouse), stop and ask first (status needs-you) and say it is about Lighthouse itself.
 - Keep a handover note in ./{note} up to date as you go: the goal, what is done, what is left, and anything
   the next person needs. If you are interrupted, another AI continues from it.
 - When done, if you worked out a reusable way to do something, save it as a skill: create or improve one
@@ -681,10 +763,25 @@ date, save or improve skills if you learned something reusable, talk in plain si
 short summary and one lighthouse-status block."""
 
     # Actions from the UI
-    def answer(self, task_id, approve, note=""):
+    def answer(self, task_id, approve, note="", choice=""):
         task = self.store.task(task_id)
         if not task or task["status"] != "needs_you":
             return False
+        if task["payload"].get("retry_ask"):
+            payload = {k: v for k, v in task["payload"].items() if k not in ("retry_ask", "attempts")}
+            choice = choice or ("retry" if approve else "stop")
+            if choice == "stop":
+                self.store.update_task(task_id, status="failed", question="", payload=payload)
+                self.store.log(task_id, "you", "Stopped")
+                return True
+            if choice == "stronger":
+                payload["stronger"] = True
+            self.store.update_task(task_id, status="queued", question="", payload=payload, answer="", session="")
+            self.store.log(task_id, "you", "Try again" + (" with a more capable model" if choice == "stronger" else ""))
+            return True
+        if approve and "lighthouse" in task["question"].lower():
+            self.store.update_task(task_id, payload=dict(task["payload"], self_ok=True))
+            task = self.store.task(task_id)
         text = ("Approved." if approve else "Declined. Do not do it; wrap up or suggest another way.") \
             + (f" {note.strip()}" if note.strip() else "")
         self.store.log(task_id, "you", text)

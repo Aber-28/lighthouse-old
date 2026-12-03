@@ -101,9 +101,53 @@ class LighthouseTest(unittest.TestCase):
         self.wait(second, "done")
 
     def test_failure_and_retry(self):
+        self.call("/api/settings", {"max_attempts": 2})
         tid = self.call("/api/tasks", {"title": "fail-me", "role_id": self.role("Developer")["id"]})["id"]
-        t = self.wait(tid, "failed")
-        self.assertIn("Pretend failure", t["output"])
+        t = self.wait(tid, "needs_you")
+        self.assertTrue(t["payload"]["retry_ask"])
+        self.assertEqual(sum(l["kind"] == "retry" for l in t["log"]), 1)
+        self.call(f"/api/tasks/{tid}/answer", {"choice": "stronger", "approve": True})
+        t = self.wait(tid, "needs_you")
+        self.assertTrue(t["payload"]["stronger"])
+        self.call(f"/api/tasks/{tid}/answer", {"choice": "stop"})
+        self.wait(tid, "failed")
+
+    def test_stuck_agent_is_stopped(self):
+        tid = self.call("/api/tasks", {"title": "loop-me", "role_id": self.role("Researcher")["id"]})["id"]
+        t = self.wait(tid, "done")
+        self.assertTrue(any(l["kind"] == "stuck" for l in t["log"]))
+        self.assertTrue(any(l["kind"] == "retry" for l in t["log"]))
+
+    def test_sign_in_lockout(self):
+        from lighthouse import server
+        server.FAILS.clear()
+        server.FAILS["1.2.3.4"] = [time.time()] * 5
+        h = type("H", (), {"client_address": ("1.2.3.4", 0)})()
+        self.assertGreater(server.make_handler(self.app)._locked(h), 0)
+        h2 = type("H", (), {"client_address": ("5.6.7.8", 0)})()
+        self.assertEqual(server.make_handler(self.app)._locked(h2), 0)
+        server.FAILS.clear()
+
+    def test_rollback_script(self):
+        import json
+        import subprocess
+        repo = tempfile.mkdtemp()
+        g = lambda *a: subprocess.run(["git", "-C", repo, "-c", "user.email=t@t", "-c", "user.name=t", *a],  # noqa: E731
+                                      capture_output=True, text=True, check=True).stdout.strip()
+        g("init", "-q"); os.makedirs(os.path.join(repo, "bin"))
+        shutil.copy(os.path.join(os.path.dirname(__file__), "..", "bin", "lighthouse"), os.path.join(repo, "bin"))
+        g("add", "-A"); g("commit", "-qm", "good"); good = g("rev-parse", "HEAD")
+        with open(os.path.join(repo, "broken.txt"), "w") as f:
+            f.write("x")
+        g("add", "-A"); g("commit", "-qm", "bad")
+        home = tempfile.mkdtemp()
+        with open(os.path.join(home, "update.json"), "w") as f:
+            json.dump({"from": good, "from_version": "0.2.7", "starts": 3}, f)
+        subprocess.run([sys.executable, os.path.join(repo, "bin", "lighthouse"), "start"], env={**os.environ, "LIGHTHOUSE_HOME": home},
+                       capture_output=True, timeout=30)
+        self.assertEqual(g("rev-parse", "HEAD"), good)
+        self.assertTrue(os.path.exists(os.path.join(home, "rolled-back.json")))
+        shutil.rmtree(repo, ignore_errors=True); shutil.rmtree(home, ignore_errors=True)
 
     def test_post_needs_custom_header_and_local_host(self):
         req = urllib.request.Request(self.base + "/api/tasks", data=b"{}", headers={"Content-Type": "application/json"})

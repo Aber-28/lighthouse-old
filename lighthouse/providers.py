@@ -370,6 +370,9 @@ def run_mock(prompt, cwd, model="", access="safe", session="", on_event=None, pr
         f.write("Use when testing Lighthouse.\n1. Do the thing.\n")
     on_event and on_event("tool", "Write skills/mock-procedure.md")
     lower = prompt.lower()
+    if "loop-me" in lower and "last attempt at this task failed" not in lower:
+        for _ in range(8):
+            on_event and on_event("tool", "Bash ls /same/place")
     if "limit-me" in lower and provider == "claude":
         raise ProviderError("Claude AI usage limit reached")
     if "pick one name for an ai teammate" in lower:

@@ -61,6 +61,9 @@ LOGIN_FORM = """<form method="post" action="/login" class="form">
 <p class="small muted">Forgot it? On the Lighthouse computer run <code>lighthouse password</code>.</p>"""
 
 
+FAILS = {}   # device address -> times of wrong passwords
+
+
 def hash_password(password, salt=None):
     salt = salt or secrets.token_bytes(16)
     digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 240_000)
@@ -103,7 +106,9 @@ class App:
                 "name_themes": self.engine.name_choice()[0], "name_customs": self.engine.name_choice()[1],
                 "max_custom": MAX_CUSTOM,
                 "theme": s.get("theme", "harbour"), "themes": THEMES, "lan": self.lan,
-                "access_default": s.get("access_default", "cautious")}
+                "access_default": s.get("access_default", "cautious"),
+                "max_attempts": s.get("max_attempts", 3), "task_minutes": s.get("task_minutes", 30),
+                "rollback": s.get("rollback_note", "")}
 
     def check_usage(self, cli):
         """Runs a tiny request so the AI reports its current limits (uses a sliver of the quota)."""
@@ -275,7 +280,22 @@ def make_handler(app):
                 data = data.replace(b"__THEME__", app.store.get("theme", "harbour").encode())
             return self._send(200, data, ctype)
 
+        def _locked(self):
+            """Guardrail: after 5 wrong passwords from one device (or 20 overall) in 15 minutes, wait."""
+            now = time.time()
+            for k in list(FAILS):
+                FAILS[k] = [t for t in FAILS[k] if now - t < 900]
+            mine = FAILS.get(self.client_address[0], [])
+            everyone = sum(len(v) for v in FAILS.values())
+            if len(mine) >= 5 or everyone >= 20:
+                oldest = min(mine or [t for v in FAILS.values() for t in v])
+                return max(1, int((900 - (now - oldest)) // 60) + 1)
+            return 0
+
         def _login(self):
+            wait = self._locked()
+            if wait:
+                return self._page(429, LOGIN_FORM.format(error=f'<p class="error">Too many wrong tries. Try again in {wait} minute{"s" if wait > 1 else ""}.</p>'))
             from urllib.parse import parse_qs as pq
             n = int(self.headers.get("Content-Length") or 0)
             form = pq(self.rfile.read(min(n, 10000)).decode(errors="replace"))
@@ -284,6 +304,7 @@ def make_handler(app):
             acc = app.store.get("account")
             if acc and hmac.compare_digest(user.lower(), acc["username"].lower()) and check_password(acc, pw):
                 return self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": self._new_session()})
+            FAILS.setdefault(self.client_address[0], []).append(time.time())
             time.sleep(1.5)  # slows down guessing
             return self._page(401, LOGIN_FORM.format(error='<p class="error">Wrong username or password.</p>'))
 
@@ -340,6 +361,14 @@ def make_handler(app):
                     s.set("name_customs", custom)
                     if body.get("rename") and (themes, custom) != before or body.get("rename") == "always":
                         threading.Thread(target=e.rename_all, daemon=True).start()
+                for key, lo, hi in (("max_attempts", 1, 10), ("task_minutes", 5, 240)):
+                    if key in body:
+                        try:
+                            s.set(key, max(lo, min(hi, int(body[key]))))
+                        except (TypeError, ValueError):
+                            return self._send(400, {"error": "Use a whole number."})
+                if body.get("clear_rollback"):
+                    s.set("rollback_note", "")
                 if body.get("access_default") in ("autonomous", "cautious", "strict"):
                     s.set("access_default", body["access_default"])
                 if re.fullmatch(r"[a-z]{3,20}", str(body.get("theme", ""))):
@@ -441,7 +470,8 @@ def make_handler(app):
                 if not s.task(tid):
                     return self._send(404, {"error": "No such task"})
                 if action == "answer":
-                    ok = e.answer(tid, bool(body.get("approve")), str(body.get("note", ""))[:5000])
+                    ok = e.answer(tid, bool(body.get("approve")), str(body.get("note", ""))[:5000],
+                                  choice=str(body.get("choice", ""))[:20])
                     return self._send(200 if ok else 400, {"ok": ok})
                 (e.cancel if action == "cancel" else e.retry)(tid)
                 return self._send(200, {"ok": True})
@@ -480,6 +510,8 @@ def serve(port=7788, lan=False):
     app = App(home, lan)
     app.engine.start()
     app.updater.background()
+    from .updater import confirm_started
+    confirm_started(home, app.store)
     host = "0.0.0.0" if lan else "127.0.0.1"
     httpd = ThreadingHTTPServer((host, port), make_handler(app))
     httpd.daemon_threads = True
