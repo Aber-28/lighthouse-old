@@ -21,7 +21,7 @@ async function refresh() {
     const json = JSON.stringify(await api('/api/state'));
     if (json !== lastJson) { lastJson = json; state = JSON.parse(json); render(); }
     if (openDetail) showDetail(openDetail, true);
-  } catch (e) { /* server restarting: try again on the next tick */ }
+  } catch (e) { if (!(e instanceof TypeError && /fetch/i.test(e.message))) console.error(e); }
 }
 
 const COLUMNS = [
@@ -34,9 +34,10 @@ function render() {
   $('#version').textContent = 'v' + state.version;
   const provs = Object.values(state.providers);
   $('#providers').innerHTML = Object.entries(state.providers).map(([k, p]) => {
-    const busy = p.job && p.job.status === 'running';
-    const label = busy ? (p.job.kind === 'install' ? 'installing…' : 'signing in…') : p.text;
-    return `<button class="pill ${p.ok ? 'ok' : 'missing'}" data-tool="${k}">${esc(p.name)}: ${esc(label)}</button>`;
+    const t = toolStage(k, p);
+    const label = { missing: 'not installed · Install', installing: 'installing' + (p.job?.progress != null ? ` ${Math.round(p.job.progress)}%` : '…'),
+      installed: 'installed, not signed in · Sign in', signing: 'signing in…', ready: 'signed in', unknown: p.text }[t];
+    return `<button class="pill ${p.ok ? 'ok' : 'missing'}" data-tool="${k}" title="Click to ${p.ok ? 'manage' : t === 'missing' ? 'install' : 'sign in'}">${esc(p.name)}: ${esc(label)}</button>`;
   }).join('');
   if ($('#tool-dialog').open) renderTool();
   const problems = provs.filter((p) => !p.ok);
@@ -121,55 +122,106 @@ async function showSkill(roleId, name) {
   if (!$('#detail-dialog').open) $('#detail-dialog').showModal();
 }
 
-// Installing and signing in Claude Code / Codex
+// Installing and signing in Claude Code / Codex. Both follow the same steps:
+// not installed → installing (progress bar) → installed, not signed in → signing in → signed in.
 let openTool = null;
+const submitting = {};   // cli -> log length when a code was sent; the form stays locked until Claude answers
 const lastLine = (log) => (log || '').split(/\n|> /).map((l) => l.trim()).filter(Boolean).pop() || '';
+
+function toolStage(cli, p) {
+  const j = p.job, running = j && j.status === 'running';
+  if (running && j.kind === 'install') return 'installing';
+  if (running && j.kind === 'login') return 'signing';
+  if (p.ok) return 'ready';
+  if (p.text === 'not installed') return 'missing';
+  if (p.text === 'installed, not signed in') return 'installed';
+  return 'unknown';
+}
+
+const bar = (pct) => pct == null
+  ? '<div class="progress indeterminate" role="progressbar" aria-label="Working"><div></div></div>'
+  : `<div class="progress" role="progressbar" aria-valuenow="${Math.round(pct)}" aria-valuemin="0" aria-valuemax="100"><div style="width:${pct}%"></div></div>`;
+const mmss = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+
+function stepper(stage) {
+  const steps = [['Install', ['missing', 'installing']], ['Sign in', ['installed', 'signing']], ['Ready', ['ready']]];
+  const at = steps.findIndex(([, st]) => st.includes(stage));
+  return `<ol class="stepper">${steps.map(([name], i) => `<li class="${i < at ? 'done' : i === at ? 'now' : ''}">${name}</li>`).join('')}</ol>`;
+}
+
 function renderTool() {
-  const p = state.providers[openTool];
+  const cli = openTool, p = state.providers[cli];
   if (!p) return;
-  const j = p.job;
-  const running = j && j.status === 'running';
-  const installed = p.text !== 'not installed';
-  let body = `<h3>${esc(p.name)}</h3><p><span class="pill ${p.ok ? 'ok' : 'missing'}">${esc(p.text)}</span></p>`;
-  if (running && j.kind === 'install') {
-    body += `<p>Installing for your user only (no admin rights needed). This usually takes a minute or two.</p>`;
-  } else if (running && j.kind === 'login') {
-    if (openTool === 'claude') {
-      body += j.url ? `<ol class="steps"><li><a class="button primary" href="${esc(j.url)}" target="_blank" rel="noopener">Open the Claude sign-in page</a></li>
+  const j = p.job || {};
+  const stage = toolStage(cli, p);
+  if (cli in submitting && (stage !== 'signing' || ((j.log || '').length > submitting[cli] && j.needs_code && !j.code_sent))) delete submitting[cli];
+  let body = `<h3>${esc(p.name)}</h3>${stepper(stage)}`;
+
+  if (stage === 'missing') {
+    body += `<p>${esc(p.name)} is not installed on this computer yet. Lighthouse installs it for your user only, no admin password needed.</p>`;
+    if (j.status === 'failed' && j.kind === 'install') body += `<p class="error">${esc(j.error)}</p>`;
+    body += `<button class="primary" data-tool-install="${cli}">${j.status === 'failed' ? 'Try again' : 'Install ' + esc(p.name)}</button>`;
+  } else if (stage === 'installing') {
+    body += `<p><b>Installing ${esc(p.name)}…</b></p>${bar(j.progress)}
+      <p class="small muted row between"><span>${esc(j.step)}</span><span class="mono">${mmss(j.elapsed || 0)}</span></p>
+      <p class="small muted">This usually takes a minute or two.</p>
+      <button class="ghost danger" data-tool-cancel="${cli}">Cancel</button>`;
+  } else if (stage === 'installed') {
+    body += `<p class="success">✓ ${esc(p.name)} is installed.</p><p>Now sign in with your ${cli === 'claude' ? 'Claude subscription' : 'ChatGPT account'}. Agents only ever use your sign-in, never an API key.</p>`;
+    if (j.status === 'failed' && j.kind === 'login') body += `<p class="error">${esc(j.error)}</p>`;
+    body += `<button class="primary" data-tool-login="${cli}">Sign in</button>`;
+  } else if (stage === 'signing' && (cli in submitting || (cli === 'claude' && j.code_sent))) {
+    body += `<p><b>Signing in…</b></p>${bar(null)}<p class="small muted">Checking your code with Anthropic. This takes a few seconds.</p>`;
+  } else if (stage === 'signing' && cli === 'claude') {
+    const msg = lastLine(j.log);
+    body += j.url ? `<ol class="steps"><li><a class="button primary" href="${esc(j.url)}" target="_blank" rel="noopener">Open the Claude sign-in page</a></li>
         <li>Sign in with your Claude account and approve. Use your Claude subscription, not the Console.</li>
         <li>Copy the code it shows you and paste it here:</li></ol>
-        <div class="row gap8"><input id="tool-code" class="note" placeholder="Paste the code" aria-label="Sign-in code"><button class="primary" data-tool-code="claude">Finish sign-in</button></div>
-        ${lastLine(j.log) && !/paste code|visit:|^https/i.test(lastLine(j.log)) ? `<p class="small">${esc(lastLine(j.log))}</p>` : ''}`
-        : '<p>Starting the sign-in…</p>';
-    } else {
-      body += j.url || j.code ? `<ol class="steps"><li><a class="button primary" href="${esc(j.url || 'https://auth.openai.com/codex/device')}" target="_blank" rel="noopener">Open the ChatGPT sign-in page</a></li>
+        <form class="row gap8" id="code-form"><input id="tool-code" class="note" placeholder="Paste the code" aria-label="Sign-in code" autocomplete="off" required><button class="primary">Sign in</button></form>
+        ${msg && !/paste code|visit:|^https/i.test(msg) ? `<p class="error small">${esc(msg)}</p>` : ''}`
+      : `<p><b>Starting the sign-in…</b></p>${bar(null)}`;
+    body += `<button class="ghost danger" data-tool-cancel="${cli}">Cancel</button>`;
+  } else if (stage === 'signing') {
+    body += j.url || j.code ? `<ol class="steps"><li><a class="button primary" href="${esc(j.url || 'https://auth.openai.com/codex/device')}" target="_blank" rel="noopener">Open the ChatGPT sign-in page</a></li>
         <li>Sign in with your ChatGPT account and enter this code:</li></ol>
-        <p class="device-code mono">${esc(j.code || 'see below')}</p><p class="small muted">This window updates by itself when you're done.</p>`
-        : '<p>Starting the sign-in…</p>';
-    }
-  } else if (j && j.status === 'failed') {
-    body += `<p class="error">${esc(j.error)}</p>`;
-  } else if (j && j.status === 'done' && j.kind === 'install' && installed && !p.ok) {
-    body += `<p>Installed. Now sign in so agents can use it.</p>`;
-  } else if (p.ok) {
-    body += `<p>Ready. Agents on ${esc(p.name)} run on your own sign-in.</p>`;
+        <p class="device-code mono">${esc(j.code || '…')}</p>
+        <p><b>Waiting for you to finish on the ChatGPT page…</b></p>${bar(null)}
+        <p class="small muted">This window moves on by itself when you're done.</p>`
+      : `<p><b>Starting the sign-in…</b></p>${bar(null)}`;
+    body += `<button class="ghost danger" data-tool-cancel="${cli}">Cancel</button>`;
+  } else if (stage === 'ready') {
+    body += `<p class="success">✓ Signed in. Agents on ${esc(p.name)} are ready to work.</p>
+      <button class="ghost" data-tool-login="${cli}">Sign in again</button>`;
+  } else {
+    body += `<p class="error">${esc(p.text)}</p><button class="primary" data-tool-login="${cli}">Sign in</button>`;
   }
-  const buttons = running ? `<button class="ghost danger" data-tool-cancel="${openTool}">Cancel</button>`
-    : !installed ? `<button class="primary" data-tool-install="${openTool}">Install ${esc(p.name)}</button>`
-    : `<button class="${p.ok ? 'ghost' : 'primary'}" data-tool-login="${openTool}">${p.ok ? 'Sign in again' : 'Sign in'}</button>`;
-  body += `<div class="row gap8">${buttons}</div>`;
-  if (j && j.log) body += `<details ${running && j.kind === 'install' ? 'open' : ''}><summary class="small muted">Output</summary><pre class="tool-log">${esc(j.log)}</pre></details>`;
+  if (j.log) body += `<details><summary class="small muted">Details</summary><pre class="tool-log">${esc(j.log)}</pre></details>`;
+
   const box = $('#tool');
   const typed = $('#tool-code')?.value || '';
+  const wasOpen = box.querySelector('details')?.open;
   if (box.dataset.last !== body) {
     box.dataset.last = body; box.innerHTML = body;
     if ($('#tool-code') && typed) $('#tool-code').value = typed;
+    if (wasOpen && box.querySelector('details')) box.querySelector('details').open = true;
     const log = box.querySelector('.tool-log'); if (log) log.scrollTop = log.scrollHeight;
   }
 }
 function showTool(cli) { openTool = cli; $('#tool').dataset.last = ''; renderTool(); if (!$('#tool-dialog').open) $('#tool-dialog').showModal(); }
 $('#tool-dialog').addEventListener('close', () => { openTool = null; });
 setInterval(() => { if (openTool) refresh(); }, 1000);
+
+// Sending the Claude code: lock the form at once, so it can't be sent twice while Anthropic checks it.
+document.addEventListener('submit', async (ev) => {
+  if (ev.target.id !== 'code-form') return;
+  ev.preventDefault();
+  const cli = openTool, code = $('#tool-code').value.trim();
+  if (!code || cli in submitting) return;
+  submitting[cli] = (state.providers[cli].job?.log || '').length;
+  renderTool();
+  try { await api(`/api/tools/${cli}/code`, { code }); } catch (e) { delete submitting[cli]; alert(e.message); }
+  refresh();
+});
 
 // Forms
 function formError(form, msg) { const p = form.querySelector('.error'); p.textContent = msg || ''; p.hidden = !msg; }
@@ -230,15 +282,8 @@ document.addEventListener('click', async (ev) => {
     else if (d.tool) showTool(d.tool);
     else if (d.toolInstall || d.toolLogin || d.toolCancel) {
       const cli = d.toolInstall || d.toolLogin || d.toolCancel;
-      el.disabled = true;
+      el.disabled = true; el.textContent = d.toolCancel ? 'Cancelling…' : 'Starting…';
       await api(`/api/tools/${cli}/${d.toolInstall ? 'install' : d.toolLogin ? 'login' : 'cancel'}`, {});
-      await refresh();
-    } else if (d.toolCode) {
-      const code = $('#tool-code').value.trim();
-      if (!code) return;
-      el.disabled = true;
-      await api(`/api/tools/${d.toolCode}/code`, { code });
-      $('#tool').innerHTML += '<p class="muted">Checking the code…</p>';
       await refresh();
     }
     else if (d.skill) showSkill(+d.skillRole, d.skill);

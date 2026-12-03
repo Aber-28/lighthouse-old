@@ -19,6 +19,7 @@ from . import providers
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\r")
 URL = re.compile(r"https://[^\s\"'<>]+")
+PERCENT = re.compile(r"(\d{1,3}(?:\.\d+)?)\s?%")
 DEVICE_CODE = re.compile(r"\b[A-Z0-9]{4,5}-[A-Z0-9]{4,5}\b")
 
 
@@ -63,7 +64,10 @@ class Tools:
         j = self.jobs.get(cli)
         if not j:
             return None
-        return {k: j[k] for k in ("kind", "status", "log", "url", "code", "needs_code", "error", "started")}
+        out = {k: j[k] for k in ("kind", "status", "log", "url", "code", "needs_code", "code_sent", "error",
+                                 "progress", "step", "started")}
+        out["elapsed"] = int(time.time() - j["started"])
+        return out
 
     def _start(self, cli, kind, args, shell=False):
         with self.lock:
@@ -80,7 +84,8 @@ class Tools:
             except OSError as e:
                 return False, f"Could not start: {e}"
             job = {"kind": kind, "status": "running", "log": "", "url": "", "code": "", "needs_code": False,
-                   "error": "", "started": time.time(), "proc": proc}
+                   "code_sent": False, "error": "", "progress": None, "step": "Starting…",
+                   "started": time.time(), "proc": proc}
             self.jobs[cli] = job
         threading.Thread(target=self._watch, args=(cli, job), daemon=True).start()
         return True, ""
@@ -96,6 +101,12 @@ class Tools:
                 break
             text = ANSI.sub("", chunk.decode(errors="replace"))
             job["log"] = (job["log"] + text)[-6000:]
+            pct = PERCENT.findall(text)
+            if pct:
+                job["progress"] = min(100.0, float(pct[-1]))
+            lines = [l.strip(" #>") for l in text.splitlines() if re.search(r"[A-Za-z]{3}", l) and not PERCENT.search(l)]
+            if lines:
+                job["step"] = lines[-1][:160]
             if job["kind"] == "login":
                 if not job["url"]:
                     urls = [u for u in URL.findall(job["log"]) if "auth" in u or "login" in u or "oauth" in u]
@@ -107,6 +118,7 @@ class Tools:
                         job["code"] = m.group(0)
                 if cli == "claude" and "code" in text.lower():
                     job["needs_code"] = True
+                    job["code_sent"] = False
         proc.wait()
         timer.cancel()
         providers._signin_cache.pop(cli, None)
@@ -114,6 +126,7 @@ class Tools:
             return
         if proc.returncode == 0:
             job["status"] = "done"
+            job["progress"] = 100.0
         else:
             job["status"] = "failed"
             job["error"] = explain(job["log"], proc.returncode)
@@ -140,6 +153,7 @@ class Tools:
         except OSError:
             return False, "The sign-in had already stopped. Start it again."
         j["needs_code"] = False
+        j["code_sent"] = True
         return True, ""
 
     def cancel(self, cli):

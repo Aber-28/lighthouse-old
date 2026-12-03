@@ -71,7 +71,7 @@ def _read_signin(cli, out):
             return {"ok": False, "text": "could not check sign-in"}
         method = str(st.get("authMethod", "")).lower()
         if not st.get("loggedIn"):
-            return {"ok": False, "text": "not signed in"}
+            return {"ok": False, "text": "installed, not signed in"}
         if "api" in method or "key" in method or st.get("apiProvider", "firstParty") != "firstParty":
             return {"ok": False, "text": "uses an API key, not your sign-in"}
         return {"ok": True, "text": "signed in"}
@@ -80,7 +80,7 @@ def _read_signin(cli, out):
         return {"ok": True, "text": "signed in"}
     if "api key" in low:
         return {"ok": False, "text": "uses an API key, not your sign-in"}
-    return {"ok": False, "text": "not signed in"}
+    return {"ok": False, "text": "installed, not signed in"}
 
 
 def find(cli):
