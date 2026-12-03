@@ -115,7 +115,7 @@ def suggest(themes, custom, title, job, taken):
     return unique(title, taken)
 
 
-def suggest_many(themes, custom, title, job, taken, n=4, avoid=()):
+def suggest_many(themes, custom, title, job, taken, n=5, avoid=()):
     """Several fitting names to choose from (at least three when the AI is reachable)."""
     hs = hints(themes, custom)
     skip = {t.lower() for t in [*taken, *avoid]}

@@ -675,7 +675,7 @@ function openRoleForm(role) {
   fillModelSelects(f, role ? role.model : 'auto', role ? role.backup_model : 'auto');
   if (role && !role.budget) f.elements.budget.value = '';
   f.elements.review.checked = !!role?.review;
-  $('#name-options').hidden = true; $('#name-options').innerHTML = ''; shownNames = [];
+  $('#name-options').hidden = true; $('#name-options').innerHTML = ''; shownNames = []; nameBatch = [];
   f.elements.profile.value = ''; $('#fill-note').hidden = true;
   $('#role-delete').hidden = !role || !!role.is_lead;
   $('#role-head').textContent = role ? `${role.name}${role.name !== role.title ? ' · ' + role.title : ''}` : 'New agent';
@@ -715,7 +715,8 @@ $('#role-form').addEventListener('submit', async (ev) => {
 });
 
 // Name ideas: ask the AI for a few names from your themes; click one to use it, or type your own.
-let shownNames = [];
+let shownNames = [];   // every name already suggested, so More ideas never repeats one
+let nameBatch = [];    // the five on screen now
 async function suggestNames(more) {
   const f = $('#role-form'), b = $('#suggest-name'), box = $('#name-options');
   if (!f.elements.title.value.trim()) { f.elements.title.focus(); return formError(f, 'Type the job title first, so the names can fit it.'); }
@@ -727,8 +728,9 @@ async function suggestNames(more) {
   try {
     const { names } = await api('/api/suggest-name', { title: f.elements.title.value, job: f.elements.job.value, id: f.elements.id.value ? +f.elements.id.value : null, avoid: shownNames });
     shownNames = [...shownNames, ...names];
+    nameBatch = names;
     box.innerHTML = `<span class="small muted">Pick one, or type your own above:</span>
-      <div class="row wrap gap6">${shownNames.map((n) => `<button type="button" class="pill name-pick" data-pick-name="${esc(n)}">${esc(n)}</button>`).join('')}
+      <div class="row wrap gap6">${nameBatch.map((n) => `<button type="button" class="pill name-pick" data-pick-name="${esc(n)}" aria-pressed="${n === f.elements.name.value}">${esc(n)}</button>`).join('')}
       <button type="button" class="pill" data-more-names>More ideas</button></div>`;
   } catch (e) { box.innerHTML = ''; box.hidden = true; formError(f, e.message); }
   finally { b.disabled = false; b.textContent = 'Suggest names'; }
@@ -748,10 +750,10 @@ $('#fill-agent').addEventListener('click', async (ev) => {
     if (!editing) f.elements.profile.value = d.profile || '';
     if (d.names?.length) {
       if (!f.elements.name.value.trim()) f.elements.name.value = d.names[0];
-      shownNames = d.names;
+      shownNames = d.names; nameBatch = d.names;
       $('#name-options').hidden = false;
       $('#name-options').innerHTML = `<span class="small muted">Pick one, or type your own above:</span>
-        <div class="row wrap gap6">${shownNames.map((n) => `<button type="button" class="pill name-pick" data-pick-name="${esc(n)}" aria-pressed="${n === f.elements.name.value}">${esc(n)}</button>`).join('')}
+        <div class="row wrap gap6">${nameBatch.map((n) => `<button type="button" class="pill name-pick" data-pick-name="${esc(n)}" aria-pressed="${n === f.elements.name.value}">${esc(n)}</button>`).join('')}
         <button type="button" class="pill" data-more-names>More ideas</button></div>`;
     }
     $('#fill-note').hidden = false;
