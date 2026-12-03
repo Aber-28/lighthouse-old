@@ -60,16 +60,50 @@ class Updater:
                 time.sleep(CHECK_EVERY)
         threading.Thread(target=loop, daemon=True).start()
 
-    def apply(self, engine):
-        """Download the new version, stop running agents (their tasks restart afterwards) and restart."""
+    def apply(self, engine, store=None, force=False):
+        """Install the new version safely. If agents are working, no new tasks start, and the update waits for
+        the running ones to finish (unless forced). Your data is backed up first."""
+        if not self.can_update():
+            raise RuntimeError("This copy can't update itself.")
+        if self.info.get("status") in ("downloading", "restarting"):
+            return
+        engine.paused = "update"
+        if engine.busy and not force:
+            self.info["status"] = "waiting"
+            self.info["waiting_for"] = len(engine.busy)
+            if not getattr(self, "_waiter", None):
+                self._waiter = threading.Thread(target=self._wait_then_apply, args=(engine, store), daemon=True)
+                self._waiter.start()
+            return
+        self._install(engine, store)
+
+    def _wait_then_apply(self, engine, store):
+        while engine.busy and self.info.get("status") == "waiting":
+            self.info["waiting_for"] = len(engine.busy)
+            time.sleep(2)
+        self._waiter = None
+        if self.info.get("status") == "waiting":
+            try:
+                self._install(engine, store)
+            except RuntimeError as e:
+                self.info.update(status="idle", error=str(e))
+                engine.paused = ""
+
+    def cancel(self, engine):
+        if self.info.get("status") == "waiting":
+            self.info["status"] = "idle"
+            engine.paused = ""
+
+    def _install(self, engine, store):
         with self.lock:
-            if not self.can_update():
-                raise RuntimeError("This copy can't update itself.")
             self.info["status"] = "downloading"
+            if store is not None:
+                backup_db(store)
             try:
                 _git("pull", "--ff-only", "--quiet", timeout=180)
             except (RuntimeError, subprocess.TimeoutExpired) as e:
                 self.info["status"] = "idle"
+                engine.paused = ""
                 raise RuntimeError(f"The download failed, nothing was changed: {e}")
             self.info["status"] = "restarting"
         for tid, proc in list(engine.procs.items()):
@@ -78,6 +112,23 @@ class Updater:
             except OSError:
                 pass
         threading.Thread(target=restart, daemon=True).start()
+
+
+def backup_db(store, keep=5):
+    """Guardrail: a copy of the database before every update (the newest few are kept)."""
+    import sqlite3
+    home = os.path.dirname(store.path)
+    folder = os.path.join(home, "backups")
+    os.makedirs(folder, exist_ok=True)
+    dest = os.path.join(folder, time.strftime(f"lighthouse-{VERSION}-%Y%m%d-%H%M%S.db"))
+    with store.lock:
+        target = sqlite3.connect(dest)
+        store.db.backup(target)
+        target.close()
+    old = sorted(f for f in os.listdir(folder) if f.endswith(".db"))
+    for f in old[:-keep]:
+        os.remove(os.path.join(folder, f))
+    return dest
 
 
 def restart():

@@ -265,6 +265,50 @@ class LighthouseTest(unittest.TestCase):
         self.assertEqual(self.app.engine.model_for(r, t, "codex"), "low")
         self.assertEqual(self.app.engine.model_for(r, t, "claude"), "opus")
 
+    def test_auto_ai(self):
+        from lighthouse import providers as pr
+        e = self.app.engine
+        r = self.role("Ops")
+        self.call(f"/api/roles/{r['id']}/models", {"provider": "auto", "model": "fast"})
+        r = self.role("Ops")
+        pr.USAGE.clear()
+        pr.note_usage("claude", {"pct": 90, "resets": None}, {"pct": 50, "resets": None})
+        pr.note_usage("codex", {"pct": 10, "resets": None}, {"pct": 20, "resets": None})
+        self.assertEqual(e.pick_provider(r)[0], "codex")
+        self.assertEqual(e.model_for(r, {"id": 0, "payload": {}}, "claude"), "haiku")
+        pr.note_usage("codex", {"pct": 99, "resets": None})
+        self.assertTrue(e.quota_full("codex"))
+        self.assertEqual(e.pick_provider(r)[0], "claude")
+        pr.USAGE.clear()
+
+    def test_runaway_guard(self):
+        e = self.app.engine
+        lead = self.role("Lead")
+        parent = None
+        for i in range(e.MAX_CHAIN):
+            parent = self.app.store.add_task(f"step {i}", "", lead["id"], parent_id=parent, status="done")
+        self.assertIn("in a row", e.runaway(parent))
+        pid = self.app.store.add_task("Big project", "", lead["id"], kind="project", status="active")
+        for i in range(e.MAX_PROJECT_TASKS):
+            self.app.store.add_task(f"t{i}", "", lead["id"], parent_id=pid, status="done")
+        self.assertIn("already has", e.runaway(pid))
+
+    def test_update_waits_for_running_tasks(self):
+        from lighthouse.updater import Updater, backup_db
+        e = self.app.engine
+        up = Updater()
+        up.can_update = lambda: True
+        installed = []
+        up._install = lambda engine, store: installed.append(1)
+        e.busy[999] = 1
+        up.apply(e, self.app.store)
+        self.assertEqual((up.info["status"], e.paused, installed), ("waiting", "update", []))
+        e.busy.pop(999)
+        time.sleep(2.5)
+        self.assertEqual(installed, [1])
+        self.assertTrue(os.path.exists(backup_db(self.app.store)))
+        e.paused = ""
+
     def test_parse_blocks(self):
         text = 'Hi\n```lighthouse-task\n{"role":"Ops","title":"t"}\n```\n```lighthouse-status\n{"state":"done"}\n```'
         clean, handoffs, status = parse_blocks(text)

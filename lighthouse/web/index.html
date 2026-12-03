@@ -28,6 +28,7 @@
   </div>
 </header>
 <div id="signin" class="notice" hidden></div>
+<div id="paused" class="notice" hidden></div>
 
 <div class="layout">
   <aside class="col-roles">
@@ -78,7 +79,7 @@
     <label>Job title <input name="title" required maxlength="40" placeholder="Network Engineer"></label>
     <label>What they do <input name="job" maxlength="300" placeholder="Looks after the home network, VLANs and the firewall"></label>
     <div class="row">
-      <label>AI <select name="provider"><option value="claude">Claude Code</option><option value="codex">Codex</option></select></label>
+      <label>AI <select name="provider"><option value="auto">Auto (whichever is free)</option><option value="claude">Claude Code</option><option value="codex">Codex</option></select></label>
       <label>Model <select name="model"></select></label>
       <label><span>Backup on <span class="other-ai">Codex</span></span> <select name="backup_model"></select></label>
     </div>

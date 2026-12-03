@@ -145,7 +145,8 @@ class App:
                                   "checking_usage": k in self.checking_usage,
                                   "limited_until": self.engine.limited.get(k) if self.engine.limited_now(k) else None}
                               for k in CLI_NAMES},
-                "running": list(busy), "setup": self.setup(), "update": self.updater.info}
+                "running": list(busy), "setup": self.setup(), "update": self.updater.info,
+                "paused": self.engine.paused}
 
 
 INSTALL_HELP = {
@@ -319,12 +320,15 @@ def make_handler(app):
                 return self._send(200, {"ok": True})
             if path == "/api/update/check":
                 return self._send(200, app.updater.check())
+            if path == "/api/update/cancel":
+                app.updater.cancel(e)
+                return self._send(200, {"ok": True})
             if path == "/api/update/apply":
                 try:
-                    app.updater.apply(e)
+                    app.updater.apply(e, s, force=bool(body.get("force")))
                 except RuntimeError as err:
                     return self._send(400, {"error": str(err)})
-                return self._send(200, {"ok": True})
+                return self._send(200, {"ok": True, "status": app.updater.info.get("status")})
             if path == "/api/logout":
                 s.drop_session(self._cookie("lh_session"))
                 return self._send(200, {"ok": True}, extra={"Set-Cookie": "lh_session=; Path=/; Max-Age=0"})
@@ -377,7 +381,7 @@ def make_handler(app):
             m = re.fullmatch(r"/api/roles/(\d+)/models", path)
             if m and s.role(int(m.group(1))):
                 vals = {}
-                if body.get("provider") in CLI_NAMES:
+                if body.get("provider") in (*CLI_NAMES, "auto"):
                     vals["provider"] = body["provider"]
                 for k in ("model", "backup_model"):
                     if k in body:
@@ -453,8 +457,9 @@ def check_role(b):
         return "Give the role a job title, like Researcher."
     b["review"] = 1 if b.get("review") else 0
     b.pop("is_lead", None)
-    if b.get("provider", "claude") not in CLI_NAMES:
-        return "The AI must be claude or codex."
+    b["provider"] = b.get("provider") or "auto"
+    if b["provider"] not in (*CLI_NAMES, "auto"):
+        return "The AI must be auto, claude or codex."
     b["access"] = {"full": "autonomous", "safe": "cautious"}.get(b.get("access"), b.get("access") or "inherit")
     if b["access"] not in ("inherit", "autonomous", "cautious", "strict"):
         return "Access must be inherit, autonomous, cautious or strict."

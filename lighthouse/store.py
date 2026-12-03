@@ -76,6 +76,7 @@ ROLE_FIELDS = ("name", "title", "job", "provider", "model", "backup_model", "acc
 
 class Store:
     def __init__(self, path):
+        self.path = path
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.lock = threading.RLock()

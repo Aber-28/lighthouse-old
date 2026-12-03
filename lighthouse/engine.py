@@ -128,6 +128,7 @@ class Engine:
         self.limited = {}   # provider -> time its usage limit is expected to reset
         self.lock = threading.Lock()
         self.running = False
+        self.paused = ""    # when set (the reason), no new tasks start; running ones finish
         self.retry_pause = 10
 
     # Folders
@@ -163,7 +164,13 @@ class Engine:
 
     def model_for(self, role, task, provider):
         """The model for this run: the agent's own, its backup when the other AI takes over, or an automatic pick."""
-        model = role["model"] if provider == role["provider"] else role["backup_model"]
+        if role["provider"] == "auto":   # Auto AI: the model setting is a tier that works on either AI
+            tier = {"best": "hard", "balanced": "medium", "fast": "simple"}.get(role["model"])
+            if tier:
+                return TIERS[provider][tier]
+            model = "auto"
+        else:
+            model = role["model"] if provider == role["provider"] else role["backup_model"]
         if model != "auto":
             return model
         level = task["payload"].get("difficulty") or self.rate_difficulty(task)
@@ -271,6 +278,8 @@ class Engine:
                 done = sum(k["status"] == "done" for k in kids)
                 self.store.update_task(p["id"], status="done")
                 self.store.log(p["id"], "done", f"Project finished: {done} of {len(kids)} tasks done")
+        if self.paused:
+            return
         for role in self.store.roles():
             with self.lock:
                 if role["id"] in self.busy:
@@ -306,14 +315,37 @@ class Engine:
             return False
         return bool(until)
 
+    def usable(self, p):
+        return not self.limited_now(p) and not self.quota_full(p) and providers.signin(p)["ok"]
+
+    def quota_full(self, p):
+        """Guardrail: stop starting work on an AI whose session or weekly limit is (almost) used up."""
+        u = providers.USAGE.get(p) or {}
+        now = time.time()
+        for w in (u.get("session"), u.get("week")):
+            if w and w.get("pct", 0) >= 98 and (not w.get("resets") or w["resets"] > now):
+                return True
+        return False
+
+    def auto_provider(self):
+        """Auto AI: whichever is ready and has the most quota left (Claude Code when it's a tie)."""
+        ready = [p for p in ("claude", "codex") if self.usable(p)]
+        if not ready:
+            return "claude"
+        left = lambda p: -max(((providers.USAGE.get(p) or {}).get(k) or {}).get("pct", 0) for k in ("session", "week"))  # noqa: E731
+        return max(ready, key=left)
+
     def pick_provider(self, role):
+        if role["provider"] == "auto":
+            return self.auto_provider(), ""
         want = role["provider"]
         other = OTHER[want]
-        usable = lambda p: not self.limited_now(p) and providers.signin(p)["ok"]  # noqa: E731
+        usable = self.usable
         if usable(want):
             return want, ""
         if usable(other):
-            why = "has hit its usage limit" if self.limited_now(want) else "is not signed in"
+            why = ("has hit its usage limit" if self.limited_now(want) or self.quota_full(want)
+                   else "is not signed in")
             return other, f"{NAMES[want]} {why}, so {NAMES[other]} is doing this step"
         return want, ""
 
@@ -394,8 +426,12 @@ class Engine:
         text, handoffs, hires, status = parse_all(result["text"])
         for h in handoffs:
             target = self.store.role_by_name(str(h.get("role", ""))) or role
-            new_id = self.store.add_task(str(h["title"])[:200], str(h.get("details", "")), target["id"], parent_id=tid)
+            hold = self.runaway(tid)
+            new_id = self.store.add_task(str(h["title"])[:200], str(h.get("details", "")), target["id"], parent_id=tid,
+                                         status="needs_you" if hold else "queued", question=hold)
             self.store.log(tid, "handoff", f"Handed task #{new_id} to {target['name']}: {h['title']}")
+            if hold:
+                self.store.log(new_id, "ask", hold)
         for h in hires:
             self.propose_hire(role, tid, h)
         for name, mtime in self._snapshot(role).items():
@@ -421,6 +457,26 @@ class Engine:
             self.store.update_task(tid, status="done", question="", **fields)
             self.store.log(tid, "done", "Finished")
 
+    # Guardrail: stop agents handing work to each other without end
+    MAX_PROJECT_TASKS = 30
+    MAX_CHAIN = 8
+
+    def runaway(self, tid):
+        """A question for you when a new hand-off would make a project or a chain of hand-offs too big, else ''."""
+        chain, cur, root = 0, self.store.task(tid), None
+        while cur and chain < 50:
+            if cur["kind"] == "project":
+                root = cur
+            cur = self.store.task(cur["parent_id"]) if cur["parent_id"] else None
+            chain += 1
+        if chain >= self.MAX_CHAIN:
+            return (f"This would be hand-off number {chain} in a row. Agents may be going round in circles. "
+                    "Start this task anyway?")
+        if root and len(self.store.descendants(root["id"])) >= self.MAX_PROJECT_TASKS:
+            return (f"The project \"{root['title']}\" already has {self.MAX_PROJECT_TASKS} or more tasks. "
+                    "Start this one too?")
+        return ""
+
     def plain_error(self, kind, provider, msg):
         if kind == "limit":
             return f"{NAMES[provider]} has reached its usage limit, and no other AI could take over. Try again later."
@@ -434,7 +490,7 @@ class Engine:
     def propose_hire(self, lead, tid, h):
         title = str(h["title"]).strip()[:40]
         payload = {"title": title, "job": str(h.get("job", ""))[:300],
-                   "provider": h.get("provider") if h.get("provider") in OTHER else lead["provider"],
+                   "provider": h.get("provider") if h.get("provider") in OTHER else "auto",
                    "name": names.clean(h.get("name", "")), "from_role": lead["id"]}
         why = str(h.get("why", "")).strip()
         q = f"{lead['name']} wants to hire a {title}" + (f": {why}" if why else ".")
@@ -450,6 +506,7 @@ class Engine:
         name = p.get("name") if theme and p.get("name") and p["name"].lower() not in {t.lower() for t in taken} \
             else self.name_for(p["title"], p["job"])
         rid = self.store.save_role({"name": name, "title": p["title"], "job": p["job"], "provider": p["provider"],
+                                    "model": "auto", "backup_model": "auto", "access": "inherit",
                                     "review": 1 if re.search(r"develop|engineer|code|program|script", p["title"] + p["job"], re.I) else 0})
         self.write_profile(rid)
         self.store.update_task(task["id"], status="done", question="", output=f"Hired {name} as {p['title']}.")

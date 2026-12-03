@@ -3,13 +3,14 @@ const $ = (s) => document.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const money = (n) => '$' + (n || 0).toFixed(2);
 const ago = (t) => { const s = Date.now() / 1000 - t; return s < 60 ? 'just now' : s < 3600 ? Math.floor(s / 60) + ' min ago' : s < 86400 ? Math.floor(s / 3600) + ' h ago' : Math.floor(s / 86400) + ' d ago'; };
-const AI = { claude: 'Claude Code', codex: 'Codex' };
+const AI = { claude: 'Claude Code', codex: 'Codex', auto: 'Auto AI' };
 const ACCESS = { autonomous: 'Autonomous', cautious: 'Cautious', strict: 'Supervised', full: 'Autonomous', safe: 'Cautious' };
 const ACCESS_STOPS = ['strict', 'cautious', 'autonomous'];
 // Model choices. For Codex, low / medium / high is how hard it thinks.
 const MODELS = {
   claude: [['auto', 'Auto (picks per task)'], ['', 'Default'], ['opus', 'Opus: most capable'], ['sonnet', 'Sonnet: balanced'], ['haiku', 'Haiku: fastest']],
   codex: [['auto', 'Auto (picks per task)'], ['', 'Default'], ['high', 'Deep thinking'], ['medium', 'Balanced'], ['low', 'Fast']],
+  auto: [['auto', 'Auto (picks per task)'], ['best', 'Most capable'], ['balanced', 'Balanced'], ['fast', 'Fastest']],
 };
 const OTHER_AI = { claude: 'codex', codex: 'claude' };
 const modelLabel = (ai, v) => (MODELS[ai].find(([k]) => k === v) || [v, v])[1].split(':')[0].split(' (')[0];
@@ -19,10 +20,11 @@ function modelOptions(ai, current) {
   return list.map(([k, label]) => `<option value="${esc(k)}" ${k === current ? 'selected' : ''}>${esc(label)}</option>`).join('');
 }
 function fillModelSelects(f, model, backup) {
-  const ai = f.elements.provider.value;
+  const ai = f.elements.provider.value, auto = ai === 'auto';
   f.elements.model.innerHTML = modelOptions(ai, model);
-  f.elements.backup_model.innerHTML = modelOptions(OTHER_AI[ai], backup);
-  f.querySelector('.other-ai').textContent = AI[OTHER_AI[ai]];
+  f.elements.backup_model.innerHTML = auto ? '<option value="auto">Auto</option>' : modelOptions(OTHER_AI[ai], backup);
+  f.elements.backup_model.disabled = auto;
+  f.querySelector('.other-ai').textContent = auto ? 'the other AI' : AI[OTHER_AI[ai]];
 }
 const ACCESS_ABOUT = {
   strict: '<b>Supervised.</b> Can only look. You approve every step that changes anything, even small ones.',
@@ -65,6 +67,7 @@ const LOOKS = [
 let state = { roles: [], tasks: [], skills: [], providers: {}, setup: { done: true, themes: [] } };
 let lastJson = '';
 let openDetail = null;
+let bootVersion = null;
 
 async function api(path, body) {
   const opt = body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Lighthouse': '1' }, body: JSON.stringify(body) };
@@ -78,7 +81,12 @@ async function api(path, body) {
 async function refresh() {
   try {
     const json = JSON.stringify(await api('/api/state'));
-    if (json !== lastJson) { lastJson = json; state = JSON.parse(json); draw(); }
+    if (json !== lastJson) {
+      lastJson = json; state = JSON.parse(json);
+      bootVersion ??= state.version;
+      if (state.version !== bootVersion) return location.reload();   // updated while this page was open
+      draw();
+    }
     if (openDetail) showDetail(openDetail, true);
   } catch (e) { if (!(e instanceof TypeError && /fetch/i.test(e.message))) console.error(e); }
 }
@@ -179,6 +187,11 @@ function render() {
   $('#version').textContent = 'v' + state.version;
   drawTeamAccess();
   $('#update-dot').hidden = !state.update?.available;
+  const waitingUpdate = state.update?.status === 'waiting';
+  $('#paused').hidden = !waitingUpdate;
+  $('#paused').innerHTML = waitingUpdate ? `<p><b>An update is waiting</b> for ${state.update.waiting_for || ''} running task${state.update.waiting_for === 1 ? '' : 's'} to finish. New tasks wait until it's installed. <button class="ghost" data-update-cancel>Cancel update</button></p>` : '';
+  if ($('#update-dialog').open && !updating) renderUpdate();
+  if (state.update?.status === 'restarting' && !updating) applyUpdateWatch();
   $('#open-update').title = state.update?.available ? `Version ${state.update.latest} is ready` : 'Check for updates';
   $('#providers').innerHTML = providerPills();
   const problems = Object.values(state.providers).filter((p) => !p.ok);
@@ -197,7 +210,7 @@ function render() {
       <div class="muted small">${esc(r.job)}</div>
       ${r.budget > 0 ? `<div class="bar"><div style="width:${pct}%" class="${pct >= 100 ? 'over' : ''}"></div></div>
       <div class="row between small muted"><span>Est. spend / budget</span><span class="mono">${money(r.spent)} / ${money(r.budget)}</span></div>` : ''}
-      <div class="small muted">${AI[r.provider]} ${esc(modelLabel(r.provider, r.model) || 'Default')} · ${ACCESS[levelOf(r)]}${r.access === 'inherit' ? '' : ' (own)'} · ${r.skills} skill${r.skills === 1 ? '' : 's'}${r.review ? ' · reviewed' : ''}</div>
+      <div class="small muted">${r.provider === 'auto' && r.model === 'auto' ? 'Auto AI and model' : `${AI[r.provider]} ${esc(modelLabel(r.provider, r.model) || 'Default')}`} · ${ACCESS[levelOf(r)]}${r.access === 'inherit' ? '' : ' (own)'} · ${r.skills} skill${r.skills === 1 ? '' : 's'}${r.review ? ' · reviewed' : ''}</div>
     </button>`;
   }).join('') || '<p class="muted">No agents yet.</p>';
 
@@ -485,6 +498,9 @@ function renderUpdate(err) {
   let html = '<h3>Updates</h3>';
   if (updating === 'checking') html += `<p>Checking GitHub for a newer version…</p>${bar(null)}`;
   else if (updating === 'downloading') html += `<p><b>Downloading version ${esc(u.latest)}…</b></p>${bar(null)}`;
+  else if (u.status === 'waiting') html += `<p><b>Update waiting for ${u.waiting_for || 'running'} task${u.waiting_for === 1 ? '' : 's'} to finish.</b></p>${bar(null)}
+      <p class="small muted">No new tasks start until the update is done. It installs by itself when the running work is finished.</p>
+      <div class="row gap8"><button class="ghost danger" data-update-now>Update now anyway</button><button class="ghost" data-update-cancel>Cancel update</button></div>`;
   else if (updating === 'restarting') html += `<p><b>Restarting Lighthouse…</b></p>${bar(null)}<p class="small muted">The page reloads by itself in a few seconds.</p>`;
   else if (u.error) html += `<p class="error">${esc(u.error)}</p><button class="primary" data-update-check>Try again</button>`;
   else if (u.available) {
@@ -509,7 +525,13 @@ async function checkUpdate() {
 async function applyUpdate() {
   const from = state.version;
   updating = 'downloading'; renderUpdate();
-  try { await api('/api/update/apply', {}); } catch (e) { updating = null; return renderUpdate(e.message); }
+  let res;
+  try { res = await api('/api/update/apply', {}); } catch (e) { updating = null; return renderUpdate(e.message); }
+  if (res.status === 'waiting') { updating = null; lastJson = ''; await refresh(); return renderUpdate(); }
+  applyUpdateWatch(from);
+}
+
+function applyUpdateWatch(from = state.version) {
   updating = 'restarting'; renderUpdate();
   const started = Date.now();
   const poll = async () => {
@@ -524,9 +546,20 @@ async function applyUpdate() {
 
 // Settings
 let setNames = null;   // name themes being picked in Settings, not saved yet
-function renderSettings() {
+// Settings is split into sections, chosen from the list on the left.
+let settingsTab = 'team';
+const SECTIONS = [['team', 'Team'], ['names', 'Agent names'], ['look', 'Appearance'], ['ai', 'AI and sign-in'], ['account', 'Account'], ['updates', 'Updates']];
+function aiSelect(r) {
+  return `<select data-m="provider" aria-label="AI for ${esc(r.name)}">${[['auto', 'Auto'], ['claude', 'Claude Code'], ['codex', 'Codex']]
+    .map(([k, l]) => `<option value="${k}" ${r.provider === k ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
+}
+function backupCell(r) {
+  if (r.provider === 'auto') return '<span class="small muted">Auto: uses whichever AI is free</span>';
+  return `<select data-m="backup_model" aria-label="Backup model on ${AI[OTHER_AI[r.provider]]} for ${esc(r.name)}">${modelOptions(OTHER_AI[r.provider], r.backup_model)}</select><br><span class="small muted">on ${AI[OTHER_AI[r.provider]]}</span>`;
+}
+function settingsSection(tab) {
   const s = state.setup;
-  const html = `<h3>Settings</h3>
+  if (tab === 'team') return `
     <h4>Team access</h4>
     <div class="team-access">
       <div class="row between"><span class="small muted">How much can agents do on their own?</span><b id="team-access-label" class="small"></b></div>
@@ -535,23 +568,36 @@ function renderSettings() {
       <p class="small muted" id="team-access-about"></p>
     </div>
     <h4>Models</h4>
-    <p class="small muted">Which AI and model each agent uses, and its backup on the other AI when one runs out of quota. Auto picks the model for each task by how hard it is.</p>
+    <p class="small muted">Leave everything on Auto and Lighthouse chooses: the AI with the most quota left, and a lighter or stronger model depending on how hard each task is. Or pick yourself. The backup is used when the other AI takes over.</p>
     <table class="models"><thead><tr><th>Agent</th><th>AI</th><th>Model</th><th>Backup</th></tr></thead><tbody>
     ${state.roles.map((r) => `<tr data-models-row="${r.id}"><td>${esc(r.name)}${r.name !== r.title ? `<br><span class="small muted">${esc(r.title)}</span>` : ''}</td>
-      <td><select data-m="provider" aria-label="AI for ${esc(r.name)}"><option value="claude" ${r.provider === 'claude' ? 'selected' : ''}>Claude Code</option><option value="codex" ${r.provider === 'codex' ? 'selected' : ''}>Codex</option></select></td>
+      <td>${aiSelect(r)}</td>
       <td><select data-m="model" aria-label="Model for ${esc(r.name)}">${modelOptions(r.provider, r.model)}</select></td>
-      <td><select data-m="backup_model" aria-label="Backup model on ${AI[OTHER_AI[r.provider]]} for ${esc(r.name)}">${modelOptions(OTHER_AI[r.provider], r.backup_model)}</select><br><span class="small muted">on ${AI[OTHER_AI[r.provider]]}</span></td></tr>`).join('')}
+      <td>${backupCell(r)}</td></tr>`).join('')}
     </tbody></table>
-    <h4>Look</h4>${choiceGrid(LOOKS, s.theme, 'data-set-look')}
-    <h4>Agent names</h4><p class="small muted">Now: ${esc(themeSummary(s.name_themes, s.name_customs))}. Pick as many as you like.</p>
+    <div class="row gap8" style="margin-top:8px"><button class="ghost" data-all-auto>Set everyone to Auto</button></div>`;
+  if (tab === 'names') return `<h4>Agent names</h4><p class="small muted">Now: ${esc(themeSummary(s.name_themes, s.name_customs))}. Pick as many as you like.</p>
     ${nameGrid(s.themes, setNames ?? s.name_themes, s.name_customs, 'data-set-names', 's')}
-
-    <div class="row gap8 wrap" style="margin-top:8px"><button class="primary" data-save-names>Save</button><button class="ghost" data-rename>Save and rename everyone</button><span class="small muted">Save keeps current names; new agents use the themes.</span></div>
-    <h4>Account</h4><p class="small">${s.account ? 'Signed in as <b>' + esc(s.account) + '</b>' : 'No account yet.'}</p>
+    <div class="row gap8 wrap" style="margin-top:8px"><button class="primary" data-save-names>Save</button><button class="ghost" data-rename>Save and rename everyone</button><span class="small muted">Save keeps current names; new agents use the themes.</span></div>`;
+  if (tab === 'look') return `<h4>Appearance</h4>${choiceGrid(LOOKS, s.theme, 'data-set-look')}`;
+  if (tab === 'ai') return `<h4>AI and sign-in</h4><p class="small muted">Agents only ever use your own sign-in, never API keys.</p>
+    ${Object.entries(state.providers).map(([k, p]) => `<div class="tool-row"><div><b>${esc(p.name)}</b><br><span class="small ${p.ok ? 'success' : 'muted'}">${p.ok ? '✓ signed in' : esc(p.text)}</span>
+      ${p.usage ? `<br><span class="small muted">${p.usage.session ? `Session ${Math.round(p.usage.session.pct)}% used` : ''}${p.usage.week ? ` · Week ${Math.round(p.usage.week.pct)}% used` : ''}</span>` : ''}</div>
+      <button class="${p.ok ? 'ghost' : 'primary'}" data-tool="${k}">${p.ok ? 'Manage' : p.text === 'not installed' ? 'Install' : 'Sign in'}</button></div>`).join('')}`;
+  if (tab === 'account') return `<h4>Account</h4><p class="small">${s.account ? 'Signed in as <b>' + esc(s.account) + '</b>' : 'No account yet.'}</p>
     <div class="form"><div class="row"><label>${s.account ? 'New password' : 'Username'} <input id="s-a" ${s.account ? 'type="password" autocomplete="new-password"' : 'autocomplete="username"'}></label>
       ${s.account ? '' : '<label>Password <input id="s-b" type="password" autocomplete="new-password"></label>'}
       <button class="ghost" data-save-account style="align-self:flex-end">Save</button></div></div>
     <div class="row gap8" style="margin-top:12px">${s.local ? '' : '<button class="ghost" data-logout>Sign out</button>'}<button class="ghost" data-rerun>Run the setup again</button></div>`;
+  const u = state.update || {};
+  return `<h4>Updates</h4><p>You have version <b>${esc(state.version)}</b>.${u.available ? ` Version <b>${esc(u.latest)}</b> is ready.` : ''}</p>
+    <p class="small muted">Before updating, Lighthouse saves a copy of your data. If agents are working, it waits for them to finish and starts no new tasks until the update is done.</p>
+    <button class="primary" data-open-update>Check for updates</button>`;
+}
+function renderSettings() {
+  const html = `<h3>Settings</h3><div class="settings-layout">
+    <nav class="settings-nav" aria-label="Settings sections">${SECTIONS.map(([k, l]) => `<button class="${k === settingsTab ? 'on' : ''}" data-settings-tab="${k}" aria-current="${k === settingsTab}">${l}</button>`).join('')}</nav>
+    <div class="settings-body">${settingsSection(settingsTab)}</div></div>`;
   const box = $('#settings');
   const keep = {}; box.querySelectorAll('input').forEach((i) => { keep[i.id] = i.value; });
   if (box.dataset.last !== html) {
@@ -591,6 +637,7 @@ function openRoleForm(role) {
   f.reset(); formError(f);
   for (const k of ['id', 'name', 'title', 'job', 'provider', 'access', 'budget']) f.elements[k].value = role ? (role[k] ?? '') : (k === 'provider' ? 'claude' : k === 'access' ? 'cautious' : '');
   setAccess(role ? role.access : 'inherit');
+  if (!role) f.elements.provider.value = 'auto';
   fillModelSelects(f, role ? role.model : 'auto', role ? role.backup_model : 'auto');
   if (role && !role.budget) f.elements.budget.value = '';
   f.elements.review.checked = !!role?.review;
@@ -746,6 +793,15 @@ document.addEventListener('click', async (ev) => {
     else if (el.id === 'open-update') { renderUpdate(); $('#update-dialog').showModal(); checkUpdate(); }
     else if ('updateCheck' in d) checkUpdate();
     else if ('updateApply' in d) { el.disabled = true; applyUpdate(); }
+    else if (d.settingsTab) { settingsTab = d.settingsTab; $('#settings').dataset.last = ''; renderSettings(); }
+    else if ('openUpdate' in d) { $('#settings-dialog').close(); $('#open-update').click(); }
+    else if ('allAuto' in d) {
+      if (!confirm('Set every agent to Auto for the AI, the model and the backup?')) return;
+      for (const r of state.roles) await api(`/api/roles/${r.id}/models`, { provider: 'auto', model: 'auto', backup_model: 'auto' });
+      lastJson = ''; await refresh(); $('#settings').dataset.last = ''; renderSettings();
+    }
+    else if ('updateNow' in d) { el.disabled = true; await api('/api/update/apply', { force: true }); applyUpdateWatch(); }
+    else if ('updateCancel' in d) { await api('/api/update/cancel', {}); lastJson = ''; await refresh(); renderUpdate(); }
     else if (el.id === 'open-settings') { $('#settings').dataset.last = ''; renderSettings(); $('#settings-dialog').showModal(); }
     else if (d.role) openRoleForm(roleById(+d.role));
     else if (d.task) showDetail(+d.task);
