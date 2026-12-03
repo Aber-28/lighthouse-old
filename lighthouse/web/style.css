@@ -259,3 +259,17 @@ table.models th { text-align: left; font-size: .78rem; color: var(--muted); font
 table.models td { padding: 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
 table.models select { width: 100%; min-height: 30px; padding: 3px 6px; border: var(--border) solid var(--line2); border-radius: var(--radius); background: var(--bg); }
 #settings-dialog { width: min(720px, calc(100vw - 24px)); }
+.projects { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px; margin-bottom: 14px; }
+.project { gap: 6px; }
+.gauge { display: inline-flex; align-items: center; gap: 2px; }
+.gauge svg { display: block; overflow: visible; }
+.gauge circle { fill: none; stroke-width: 3.2; stroke-linecap: round; }
+.gauge .g-track { stroke: var(--line); }
+.gauge .g-fill { stroke: var(--ok); transition: stroke-dasharray .6s ease; }
+.gauge.warn .g-fill { stroke: var(--warn); }
+.gauge.bad .g-fill { stroke: var(--bad); }
+.gauge .g-needle { stroke: var(--ink); stroke-width: 1.4; stroke-linecap: round; }
+.gauge .g-hub { fill: var(--ink); stroke: none; }
+.gauge .g-label { font: 700 6.5px var(--font); fill: var(--muted); text-anchor: middle; }
+.gauge .g-pct { font: 600 .78rem var(--mono); min-width: 2.4em; color: var(--ink); }
+.gauge.bad .g-pct { color: var(--bad); }

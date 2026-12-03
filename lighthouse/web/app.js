@@ -114,11 +114,19 @@ function when(ts) {
   const d = new Date(ts * 1000), soon = ts - Date.now() / 1000 < 86400;
   return soon ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : d.toLocaleDateString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' });
 }
+// A round dial, like a rev counter: a 270° arc that fills clockwise, the % in the middle, the label in the gap.
 function meter(label, w) {
   if (!w) return '';
   const pct = Math.max(0, Math.min(100, w.pct));
   const cls = pct >= 95 ? 'bad' : pct >= 80 ? 'warn' : '';
-  return `<span class="meter ${cls}"><span class="m-label">${label}</span><span class="m-bar"><i style="width:${pct}%"></i></span><span class="m-pct">${Math.round(pct)}%</span></span>`;
+  const C = 2 * Math.PI * 15, sweep = C * 0.75;
+  const angle = 135 + 270 * (pct / 100), rad = (angle * Math.PI) / 180;
+  const nx = (18 + 11 * Math.cos(rad)).toFixed(2), ny = (18 + 11 * Math.sin(rad)).toFixed(2);
+  return `<span class="gauge ${cls}"><svg viewBox="0 0 36 36" width="34" height="34" aria-hidden="true">
+      <circle cx="18" cy="18" r="15" class="g-track" stroke-dasharray="${sweep.toFixed(2)} ${C.toFixed(2)}" transform="rotate(135 18 18)"/>
+      <circle cx="18" cy="18" r="15" class="g-fill" stroke-dasharray="${(sweep * pct / 100).toFixed(2)} ${C.toFixed(2)}" transform="rotate(135 18 18)"/>
+      <line x1="18" y1="18" x2="${nx}" y2="${ny}" class="g-needle"/><circle cx="18" cy="18" r="1.8" class="g-hub"/>
+      <text x="18" y="33.5" class="g-label">${label}</text></svg><span class="g-pct">${Math.round(pct)}%</span></span>`;
 }
 function meters(k, p) {
   if (!p.ok) return '';
@@ -128,7 +136,7 @@ function meters(k, p) {
   const tip = [u.session && `Session (5 hours): ${Math.round(u.session.pct)}% used${u.session.resets ? ', resets ' + when(u.session.resets) : ''}`,
     u.week && `Week: ${Math.round(u.week.pct)}% used${u.week.resets ? ', resets ' + when(u.week.resets) : ''}`,
     `Updated ${ago(u.updated)}. Click to check now.`].filter(Boolean).join('\n');
-  return `<button class="meters" data-usage-refresh="${k}" title="${esc(tip)}" aria-label="${esc(p.name)} usage. ${esc(tip)}">${meter('5h', u.session)}${meter('Week', u.week)}</button>`;
+  return `<button class="meters" data-usage-refresh="${k}" title="${esc(tip)}" aria-label="${esc(p.name)} usage. ${esc(tip)}">${meter('5H', u.session)}${meter('WK', u.week)}</button>`;
 }
 
 function providerPills() {
@@ -144,8 +152,28 @@ function providerPills() {
   }).join('');
 }
 
+// Which project a task belongs to (follows parent links up to a project).
+function projectOf(t) {
+  const byId = projectOf.map;
+  for (let cur = t, n = 0; cur && n < 30; cur = byId.get(cur.parent_id), n++) if (cur.kind === 'project' && cur !== t) return cur;
+  return null;
+}
+function drawProjects() {
+  projectOf.map = new Map(state.tasks.map((t) => [t.id, t]));
+  const kidsOf = (p) => state.tasks.filter((t) => t !== p && projectOf(t) === p);
+  const live = state.tasks.filter((t) => t.kind === 'project' && !['done', 'failed'].includes(t.status));
+  $('#projects-wrap').hidden = !live.length;
+  $('#projects').innerHTML = live.map((p) => {
+    const kids = kidsOf(p), done = kids.filter((k) => k.status === 'done').length;
+    const pct = kids.length ? Math.round((done / kids.length) * 100) : 0;
+    const label = p.status === 'needs_you' ? 'Needs you' : kids.length ? `${done} of ${kids.length} tasks done` : 'Planning…';
+    return `<button class="card project" data-task="${p.id}"><div class="row between"><b>${esc(p.title)}</b><span class="small muted">${label}</span></div>
+      <div class="bar"><div style="width:${pct}%"></div></div></button>`;
+  }).join('');
+}
+
 const COLUMNS = [['queued', 'Queued'], ['running', 'Working'], ['needs_you', 'Needs you'], ['done', 'Done']];
-const KIND = { review: 'Review', hire: 'Hire' };
+const KIND = { review: 'Review', hire: 'Hire', project: 'Project' };
 
 function render() {
   $('#version').textContent = 'v' + state.version;
@@ -173,8 +201,9 @@ function render() {
     </button>`;
   }).join('') || '<p class="muted">No agents yet.</p>';
 
+  drawProjects();
   $('#board').innerHTML = COLUMNS.map(([key, title]) => {
-    const match = (t) => key === 'done' ? ['done', 'failed'].includes(t.status) : key === 'running' ? ['running', 'review'].includes(t.status) : t.status === key;
+    const match = (t) => key === 'done' ? ['done', 'failed'].includes(t.status) : key === 'running' ? ['running', 'review'].includes(t.status) : t.status === key && !(t.kind === 'project' && t.status === 'active');
     const tasks = state.tasks.filter(match).sort((a, b) => key === 'queued' ? a.id - b.id : b.updated - a.updated).slice(0, key === 'done' ? 25 : 100);
     return `<section class="column"><h3>${title} <span class="muted small">${tasks.length}</span></h3>
       ${tasks.map((t) => `<button class="card task ${t.status}" data-task="${t.id}">
@@ -182,6 +211,7 @@ function render() {
         <div class="row wrap gap6">
           <span class="tag">${esc(roleName(t.role_id))}</span>
           ${KIND[t.kind] ? `<span class="tag kind">${KIND[t.kind]}</span>` : ''}
+          ${projectOf(t) ? `<span class="tag kind" title="Part of this project">${esc(projectOf(t).title.slice(0, 24))}</span>` : ''}
           ${t.status === 'review' ? '<span class="tag kind">In review</span>' : ''}
           ${t.status === 'failed' ? '<span class="tag bad">Stopped</span>' : ''}
           ${t.cost ? `<span class="mono small muted">${money(t.cost)}</span>` : ''}
@@ -214,7 +244,7 @@ async function showDetail(id, quiet) {
   let t;
   try { t = await api('/api/tasks/' + id); } catch (e) { if (!quiet) alert(e.message); return; }
   openDetail = id;
-  const status = { queued: 'Queued', running: 'Working', review: 'In review', needs_you: 'Needs you', done: 'Done', failed: 'Stopped' }[t.status] || t.status;
+  const status = { queued: 'Queued', running: 'Working', review: 'In review', needs_you: 'Needs you', done: 'Done', failed: 'Stopped', active: 'In progress' }[t.status] || t.status;
   const html = `<h3>${esc(t.title)}</h3>
     <div class="row wrap gap8 small muted"><span class="tag">${esc(roleName(t.role_id))}</span><span>${status}</span><span>#${t.id}</span>
       ${t.cost ? `<span class="mono">${money(t.cost)}</span>` : ''}${t.parent_id ? `<span>from #${t.parent_id}</span>` : ''}</div>
@@ -223,7 +253,7 @@ async function showDetail(id, quiet) {
     ${t.details ? `<h4>What was asked</h4><div class="result">${esc(t.details)}</div>` : ''}
     <details><summary class="small muted">Activity (technical)</summary><div class="log">${t.log.map((l) => `<div class="log-${l.kind}"><span class="muted mono">${new Date(l.ts * 1000).toLocaleTimeString()}</span> <b>${esc(l.kind)}</b> ${esc(l.text)}</div>`).join('')}</div></details>
     <div class="row gap8 end" style="margin-top:10px">
-      ${['queued', 'running', 'needs_you', 'review'].includes(t.status) ? `<button class="ghost danger" data-cancel="${t.id}">Cancel task</button>` : ''}
+      ${['queued', 'running', 'needs_you', 'review', 'active'].includes(t.status) ? `<button class="ghost danger" data-cancel="${t.id}">Cancel task</button>` : ''}
       ${['done', 'failed'].includes(t.status) && t.kind === 'work' ? `<button class="ghost" data-retry="${t.id}">Run again</button>` : ''}
     </div>`;
   const box = $('#detail');
@@ -534,13 +564,25 @@ function renderSettings() {
 // Forms
 function formError(form, msg) { const p = form.querySelector('.error'); p.textContent = msg || ''; p.hidden = !msg; }
 
-function openTaskForm() {
+// New task: goes to the Lead, who passes it on (or pick an agent yourself).
+// New project: the Lead plans it, splits it into tasks and shares them out.
+let taskMode = 'task';
+function openTaskForm(mode) {
   if (!state.roles.length) return openRoleForm();
-  const f = $('#task-form');
+  taskMode = mode;
+  const f = $('#task-form'), project = mode === 'project';
   f.reset(); formError(f);
-  f.elements.role_id.innerHTML = state.roles.map((r) => `<option value="${r.id}">${esc(r.name)}${r.name !== r.title ? ' (' + esc(r.title) + ')' : ''}</option>`).join('');
   const lead = state.roles.find((r) => r.is_lead);
+  $('#task-head').textContent = project ? 'New project' : 'New task';
+  $('#task-about').textContent = project
+    ? `${lead ? lead.name : 'The Lead'} plans it, splits it into tasks and shares them out across the team, hiring if needed.`
+    : `${lead ? lead.name + ' (the Lead)' : 'The Lead'} passes it to the right agent. Or pick one yourself.`;
+  $('#task-title-label').textContent = project ? 'Project name' : 'What needs doing?';
+  f.elements.title.placeholder = project ? 'Nightly backups for every VM' : 'Check why the nightly backup failed';
+  $('#task-role-wrap').hidden = project;
+  f.elements.role_id.innerHTML = state.roles.map((r) => `<option value="${r.id}">${esc(r.name)}${r.name !== r.title ? ' (' + esc(r.title) + ')' : ''}${r.is_lead ? ', decides who does it' : ''}</option>`).join('');
   if (lead) f.elements.role_id.value = lead.id;
+  $('#task-go').textContent = project ? 'Start project' : 'Start task';
   $('#task-dialog').showModal();
 }
 
@@ -566,7 +608,7 @@ $('#task-form').addEventListener('submit', async (ev) => {
   if (ev.submitter?.value !== 'ok') return;
   ev.preventDefault();
   try {
-    await api('/api/tasks', { title: f.elements.title.value, details: f.elements.details.value, role_id: +f.elements.role_id.value });
+    await api('/api/tasks', { title: f.elements.title.value, details: f.elements.details.value, kind: taskMode, role_id: taskMode === 'project' ? null : +f.elements.role_id.value });
     $('#task-dialog').close(); refresh();
   } catch (e) { formError(f, e.message); }
 });
@@ -698,7 +740,8 @@ document.addEventListener('click', async (ev) => {
   if (!el) return;
   const d = el.dataset;
   try {
-    if (el.id === 'new-task') openTaskForm();
+    if (el.id === 'new-task') openTaskForm('task');
+    else if (el.id === 'new-project') openTaskForm('project');
     else if (el.id === 'new-role') openRoleForm();
     else if (el.id === 'open-update') { renderUpdate(); $('#update-dialog').showModal(); checkUpdate(); }
     else if ('updateCheck' in d) checkUpdate();

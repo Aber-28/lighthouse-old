@@ -202,6 +202,14 @@ class Store:
         sets = ", ".join(f"{k}=?" for k in vals) + ", updated=?"
         self._run(f"UPDATE tasks SET {sets} WHERE id=?", (*vals.values(), time.time(), task_id))
 
+    def descendants(self, task_id):
+        return self._all("WITH RECURSIVE d(id) AS (SELECT id FROM tasks WHERE parent_id=? "
+                         "UNION SELECT t.id FROM tasks t JOIN d ON t.parent_id=d.id) "
+                         "SELECT id, status, kind FROM tasks WHERE id IN (SELECT id FROM d)", (task_id,))
+
+    def active_projects(self):
+        return self._all("SELECT id FROM tasks WHERE kind='project' AND status='active'")
+
     def next_queued(self, role_id):
         return self.task((self._one("SELECT id FROM tasks WHERE role_id=? AND status='queued' ORDER BY id LIMIT 1",
                                     (role_id,)) or {}).get("id", -1))

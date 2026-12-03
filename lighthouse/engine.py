@@ -264,7 +264,13 @@ class Engine:
             time.sleep(1)
 
     def tick(self):
-        """Start the next queued task for every role that is free."""
+        """Start the next queued task for every role that is free, and close projects whose work is all done."""
+        for p in self.store.active_projects():
+            kids = self.store.descendants(p["id"])
+            if kids and all(k["status"] in ("done", "failed") for k in kids):
+                done = sum(k["status"] == "done" for k in kids)
+                self.store.update_task(p["id"], status="done")
+                self.store.log(p["id"], "done", f"Project finished: {done} of {len(kids)} tasks done")
         for role in self.store.roles():
             with self.lock:
                 if role["id"] in self.busy:
@@ -408,6 +414,9 @@ class Engine:
         elif branch and gitops.diff(ws, branch)[1].strip():
             self.store.update_task(tid, question="", **fields)
             self.send_to_review(role, self.store.task(tid))
+        elif task["kind"] == "project" and (handoffs or hires or self.store.descendants(tid)):
+            self.store.update_task(tid, status="active", question="", **fields)
+            self.store.log(tid, "plan", "Plan made and work handed out")
         else:
             self.store.update_task(tid, status="done", question="", **fields)
             self.store.log(tid, "done", "Finished")
@@ -558,6 +567,10 @@ or, if it needs fixing, {{"state": "done", "verdict": "changes", "notes": "exact
 ```
 - Keep the team small. Hire only when it clearly helps.
 """
+        project_note = ("# This is a project\nPlan it: break it into clear tasks and hand each one to the teammate who fits "
+                        "best (hire if nobody fits). Do small parts yourself only. Keep the plan in your handover note. "
+                        "In your summary, tell the person the plan in a few plain lines.\n\n"
+                        if task.get("kind") == "project" else "")
         git = (f"\n- Your work is on its own copy (git branch {branch}) in this folder. Lighthouse saves it and a "
                "teammate reviews it before it joins the main version. Don't switch branches.") if branch else ""
         profile = f"\n# Your profile\n{role['profile'].strip()}\n" if role["profile"].strip() else ""
@@ -572,7 +585,7 @@ Your skills (playbooks you wrote on earlier tasks, in ./skills/):
 {skills}
 Read any that fit before you start, and follow them.
 {lead}
-# Task #{task['id']}: {task['title']}
+{project_note}# {'Project' if task.get('kind') == 'project' else 'Task'} #{task['id']}: {task['title']}
 {task['details'] or '(no extra details)'}
 {history}
 # Rules

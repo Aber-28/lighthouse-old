@@ -415,10 +415,13 @@ def make_handler(app):
                 return self._send(200, {"ok": True})
             if path == "/api/tasks":
                 title = str(body.get("title", "")).strip()
-                role = s.role(int(body.get("role_id") or 0))
+                project = body.get("kind") == "project"
+                role = s.lead() if project or not body.get("role_id") else s.role(int(body.get("role_id") or 0))
+                role = role or s.lead()
                 if not title or not role:
-                    return self._send(400, {"error": "Give the task a title and pick a role."})
-                tid = s.add_task(title[:200], str(body.get("details", ""))[:20000], role["id"])
+                    return self._send(400, {"error": "Give it a title. There must be at least one agent."})
+                tid = s.add_task(title[:200], str(body.get("details", ""))[:20000], role["id"],
+                                 kind="project" if project else "work")
                 s.log(tid, "you", "Created")
                 return self._send(200, {"id": tid})
             m = re.fullmatch(r"/api/tools/(claude|codex)/(install|login|code|cancel)", path)
