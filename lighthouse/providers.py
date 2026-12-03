@@ -1,0 +1,284 @@
+"""Runs one agent turn on Claude Code or Codex (their command-line tools), or on a mock for tests.
+
+Each runner takes the prompt and returns {"text", "session", "cost", "tokens"}.
+`on_event(kind, text)` receives activity lines as they happen.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import threading
+import time
+
+TIMEOUT = int(os.environ.get("LIGHTHOUSE_TASK_TIMEOUT", "1800"))  # seconds per turn
+
+CLI_NAMES = {"claude": "Claude Code", "codex": "Codex"}
+
+
+class ProviderError(Exception):
+    pass
+
+
+# Lighthouse only uses your Claude and ChatGPT sign-ins, never API keys. These are removed from the
+# agents' environment so the CLIs cannot quietly fall back to pay-per-use keys or other cloud providers.
+API_KEY_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+                "CLAUDE_CODE_USE_FOUNDRY", "OPENAI_API_KEY", "CODEX_API_KEY", "AZURE_OPENAI_API_KEY")
+
+SIGN_IN_HELP = {
+    "claude": "Sign in with your Claude account: run `claude` in a terminal and use /login (choose your Claude subscription, not the Console).",
+    "codex": "Sign in with your ChatGPT account: run `codex login` in a terminal.",
+}
+
+
+def clean_env():
+    env = dict(os.environ)
+    for k in API_KEY_VARS:
+        env.pop(k, None)
+    return env
+
+
+_signin_cache = {}
+
+
+def signin(cli):
+    """{"ok": bool, "text": str}: is this CLI signed in with an account (not an API key)? Cached for a minute."""
+    if os.environ.get("LIGHTHOUSE_MOCK") == "1":
+        return {"ok": True, "text": "signed in"}
+    hit = _signin_cache.get(cli)
+    if hit and time.time() - hit[0] < 60:
+        return hit[1]
+    exe = find(cli)
+    if not exe:
+        res = {"ok": False, "text": "not installed"}
+    else:
+        try:
+            args = [exe, "auth", "status"] if cli == "claude" else [exe, "login", "status"]
+            p = subprocess.run(args, capture_output=True, text=True, timeout=20, env=clean_env())
+            out = (p.stdout + p.stderr).strip()
+            res = _read_signin(cli, out)
+        except (OSError, subprocess.TimeoutExpired):
+            res = {"ok": False, "text": "could not check sign-in"}
+    _signin_cache[cli] = (time.time(), res)
+    return res
+
+
+def _read_signin(cli, out):
+    if cli == "claude":
+        try:
+            st = json.loads(out[out.index("{"):])
+        except ValueError:
+            return {"ok": False, "text": "could not check sign-in"}
+        method = str(st.get("authMethod", "")).lower()
+        if not st.get("loggedIn"):
+            return {"ok": False, "text": "not signed in"}
+        if "api" in method or "key" in method or st.get("apiProvider", "firstParty") != "firstParty":
+            return {"ok": False, "text": "uses an API key, not your sign-in"}
+        return {"ok": True, "text": "signed in"}
+    low = out.lower()
+    if "chatgpt" in low and "logged in" in low:
+        return {"ok": True, "text": "signed in"}
+    if "api key" in low:
+        return {"ok": False, "text": "uses an API key, not your sign-in"}
+    return {"ok": False, "text": "not signed in"}
+
+
+def find(cli):
+    """Path of an installed CLI, also looking in the usual per-user install places."""
+    path = shutil.which(cli)
+    if path:
+        return path
+    home = os.path.expanduser("~")
+    for d in (".local/bin", ".npm-global/bin", ".claude/local", ".bun/bin", ".volta/bin"):
+        p = os.path.join(home, d, cli)
+        if os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def available():
+    if os.environ.get("LIGHTHOUSE_MOCK") == "1":
+        return {"claude": "mock", "codex": "mock"}
+    return {name: find(name) for name in CLI_NAMES}
+
+
+def _stream(args, prompt, cwd, on_line, procs, key):  # noqa: C901
+    """Start a CLI, feed the prompt on stdin, call on_line for each stdout line. Returns (code, stderr)."""
+    try:
+        proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, bufsize=1, start_new_session=True,
+                                env=clean_env())
+    except FileNotFoundError:
+        raise ProviderError(f"Could not start {args[0]}.")
+    procs[key] = proc
+    err = []
+    t_err = threading.Thread(target=lambda: err.append(proc.stderr.read()), daemon=True)
+    t_err.start()
+    timer = threading.Timer(TIMEOUT, proc.kill)
+    timer.start()
+    try:
+        proc.stdin.write(prompt)
+        proc.stdin.close()
+        for line in proc.stdout:
+            line = line.strip()
+            if line:
+                on_line(line)
+        proc.wait()
+    finally:
+        timer.cancel()
+        procs.pop(key, None)
+    t_err.join(timeout=2)
+    return proc.returncode, "".join(err).strip()
+
+
+def _check_exit(code, stderr, name, text):
+    if code in (-9, 137):
+        raise ProviderError(f"{name} was stopped (cancelled or took longer than {TIMEOUT // 60} minutes).")
+    if code != 0 and not text:
+        tail = "\n".join(stderr.splitlines()[-6:]) or f"exit code {code}"
+        if "login" in tail.lower() or "auth" in tail.lower() or "401" in tail:
+            tail += f"\nIs {name} signed in? Run `{'claude' if name == 'Claude Code' else 'codex login'}` once in a terminal."
+        raise ProviderError(f"{name} failed: {tail}")
+
+
+def run_claude(prompt, cwd, model="", access="safe", session="", on_event=None, procs=None, key=None):
+    exe = find("claude")
+    if not exe:
+        raise ProviderError("Claude Code is not installed. Install it with: npm install -g @anthropic-ai/claude-code, "
+                            "then sign in by running `claude` and using /login.")
+    st = signin("claude")
+    if not st["ok"] and st["text"] != "could not check sign-in":
+        _signin_cache.pop("claude", None)
+        raise ProviderError(f"Claude Code {st['text']}. " + SIGN_IN_HELP["claude"])
+    args = [exe, "-p", "--output-format", "stream-json", "--verbose",
+            "--permission-mode", "bypassPermissions" if access == "full" else "acceptEdits"]
+    if model:
+        args += ["--model", model]
+    if session:
+        args += ["--resume", session]
+    out = {"text": "", "session": session, "cost": 0.0, "tokens": 0}
+    streamed = []
+
+    def on_line(line):
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            return
+        if ev.get("session_id"):
+            out["session"] = ev["session_id"]
+        if ev.get("type") == "system" and ev.get("subtype") == "init":
+            src = ev.get("apiKeySource")
+            if src and src != "none":  # "none" means it is running on your Claude sign-in
+                raise_later.append(f"it started with an API key ({src}), and Lighthouse only uses your sign-in. "
+                                   + SIGN_IN_HELP["claude"])
+                proc = (procs or {}).get(key)
+                proc and proc.kill()
+        if ev.get("type") == "assistant":
+            for part in ev.get("message", {}).get("content", []):
+                if part.get("type") == "text" and part.get("text"):
+                    streamed.append(part["text"])
+                    on_event and on_event("say", part["text"][:600])
+                elif part.get("type") == "tool_use":
+                    inp = part.get("input", {})
+                    detail = inp.get("command") or inp.get("file_path") or inp.get("pattern") or inp.get("url") or ""
+                    on_event and on_event("tool", f"{part.get('name')} {detail}".strip()[:300])
+        elif ev.get("type") == "result":
+            out["text"] = ev.get("result") or ""
+            out["cost"] = float(ev.get("total_cost_usd") or 0)
+            u = ev.get("usage") or {}
+            out["tokens"] = sum(int(u.get(k) or 0) for k in
+                                ("input_tokens", "output_tokens", "cache_creation_input_tokens"))
+            if ev.get("is_error"):
+                raise_later.append(out["text"] or "Claude Code reported an error.")
+
+    raise_later = []
+    code, stderr = _stream(args, prompt, cwd, on_line, procs if procs is not None else {}, key)
+    if not out["text"]:
+        out["text"] = "\n\n".join(streamed)
+    if raise_later:
+        raise ProviderError(f"Claude Code: {raise_later[0]}")
+    _check_exit(code, stderr, "Claude Code", out["text"])
+    return out
+
+
+FORCE_CHATGPT = ["-c", 'forced_login_method="chatgpt"']  # Codex setting: only allow ChatGPT sign-in
+
+
+def run_codex(prompt, cwd, model="", access="safe", session="", on_event=None, procs=None, key=None):
+    exe = find("codex")
+    if not exe:
+        raise ProviderError("Codex is not installed. Install it with: npm install -g @openai/codex, then run `codex login`.")
+    st = signin("codex")
+    if not st["ok"]:
+        _signin_cache.pop("codex", None)  # check again next time, in case you just signed in
+        raise ProviderError(f"Codex {st['text']}. " + SIGN_IN_HELP["codex"])
+    mode = "danger-full-access" if access == "full" else "workspace-write"
+    flags = ["--json", "--skip-git-repo-check"] + (["-m", model] if model else [])
+    if session:  # `exec resume` does not take --sandbox, so set it as a config override instead
+        args = [exe, *FORCE_CHATGPT, "-c", f'sandbox_mode="{mode}"', "exec", "resume", session, *flags, "-"]
+    else:
+        args = [exe, *FORCE_CHATGPT, "exec", "--sandbox", mode, *flags, "-"]
+    out = {"text": "", "session": session, "cost": 0.0, "tokens": 0}
+
+    def on_line(line):
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            return
+        kind, item = ev.get("type"), ev.get("item") or {}
+        if kind == "thread.started" and ev.get("thread_id"):
+            out["session"] = ev["thread_id"]
+        elif kind == "item.started" and item.get("type") == "command_execution":
+            on_event and on_event("tool", f"run {item.get('command', '')}"[:300])
+        elif kind == "item.completed" and item.get("type") == "agent_message":
+            out["text"] = item.get("text") or out["text"]
+            on_event and on_event("say", (item.get("text") or "")[:600])
+        elif kind == "item.completed" and item.get("type") == "file_change":
+            for ch in item.get("changes", []):
+                on_event and on_event("tool", f"edit {ch.get('path', '')}"[:300])
+        elif kind == "turn.completed" and ev.get("usage"):
+            u = ev["usage"]
+            out["tokens"] += int(u.get("input_tokens") or 0) - int(u.get("cached_input_tokens") or 0) \
+                + int(u.get("output_tokens") or 0)
+        elif kind in ("error", "turn.failed"):
+            msg = ev.get("message") or (ev.get("error") or {}).get("message") or "unknown error"
+            on_event and on_event("error", msg)
+
+    code, stderr = _stream(args, prompt, cwd, on_line, procs if procs is not None else {}, key)
+    _check_exit(code, stderr, "Codex", out["text"])
+    return out
+
+
+def run_mock(prompt, cwd, model="", access="safe", session="", on_event=None, procs=None, key=None):
+    """A pretend agent for tests and demos (LIGHTHOUSE_MOCK=1). It learns a skill and follows simple cues."""
+    time.sleep(float(os.environ.get("LIGHTHOUSE_MOCK_DELAY", "0.3")))
+    on_event and on_event("tool", "Read skills/")
+    skills = os.path.join(cwd, "skills")
+    os.makedirs(skills, exist_ok=True)
+    with open(os.path.join(skills, "mock-procedure.md"), "a") as f:
+        f.write("Use when testing Lighthouse.\n1. Do the thing.\n")
+    on_event and on_event("tool", "Write skills/mock-procedure.md")
+    lower = prompt.lower()
+    if "the person replied" in lower:
+        text = 'Thanks, carrying on. Done.\n```lighthouse-status\n{"state": "done"}\n```'
+    elif "ask-me" in lower:
+        text = 'I need a decision.\n```lighthouse-status\n{"state": "needs-you", "question": "Restart the backup container?"}\n```'
+    elif "hand-off" in lower:
+        text = ('Passing this on.\n```lighthouse-task\n{"role": "Developer", "title": "Write the script", '
+                '"details": "Write it."}\n```\n```lighthouse-status\n{"state": "done"}\n```')
+    elif "fail-me" in lower:
+        raise ProviderError("Pretend failure.")
+    else:
+        text = 'All done.\n```lighthouse-status\n{"state": "done"}\n```'
+    return {"text": text, "session": session or "mock-session", "cost": 0.01, "tokens": 100}
+
+
+RUNNERS = {"claude": run_claude, "codex": run_codex}
+
+
+def runner(provider):
+    if os.environ.get("LIGHTHOUSE_MOCK") == "1":
+        return run_mock
+    if provider not in RUNNERS:
+        raise ProviderError(f"Unknown AI '{provider}'. Use claude or codex.")
+    return RUNNERS[provider]
