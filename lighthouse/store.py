@@ -233,6 +233,9 @@ class Store:
                          (*task_ids, limit))
         return rows[::-1]
 
+    def tasks_with_status(self, status):
+        return self._all("SELECT id FROM tasks WHERE status=? ORDER BY id", (status,))
+
     def next_queued(self, role_id):
         return self.task((self._one("SELECT id FROM tasks WHERE role_id=? AND status='queued' ORDER BY id LIMIT 1",
                                     (role_id,)) or {}).get("id", -1))

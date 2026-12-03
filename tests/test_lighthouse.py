@@ -86,10 +86,30 @@ class LighthouseTest(unittest.TestCase):
 
     def test_handoff_goes_to_named_role(self):
         tid = self.call("/api/tasks", {"title": "hand-off the script", "role_id": self.role("Researcher")["id"]})["id"]
-        self.wait(tid, "done")
+        self.wait(tid, "waiting")   # it waits for the teammate instead of saying "done" with nothing
         child = next(t for t in self.call("/api/state")["tasks"] if t["parent_id"] == tid)
         self.assertEqual(child["role_id"], self.role("Developer")["id"])
         self.wait(child["id"], "done")
+        t = self.wait(tid, "done", secs=10)   # then the answer comes back on the task you made
+        self.assertEqual(t["output"], "Here is the answer: the script is written.")
+
+    def test_route_keeps_the_same_task(self):
+        tid = self.call("/api/tasks", {"title": "route-me: disk space", "role_id": self.role("Researcher")["id"]})["id"]
+        t = self.wait(tid, "done", secs=10)
+        self.assertEqual(t["role_id"], self.role("Ops")["id"])
+        self.assertIn("Check it on the box.", t["details"])
+        self.assertFalse([x for x in self.call("/api/state")["tasks"] if x["parent_id"] == tid])   # no extra task
+        self.assertTrue(any("passed this task to Ops" in l["text"] for l in t["log"]))
+
+    def test_agents_remember_setup_facts(self):
+        tid = self.call("/api/tasks", {"title": "fact-me", "role_id": self.role("Researcher")["id"]})["id"]
+        self.wait(tid, "done")
+        tid = self.call("/api/tasks", {"title": "fact-me again", "role_id": self.role("Ops")["id"]})["id"]
+        self.wait(tid, "done")
+        notes = self.call("/api/state")["setup"]["setup_notes"]
+        self.assertEqual(notes, "- Proxmox host: pve1 at 192.168.1.5")   # once, not twice
+        prompt = self.app.engine.prompt(self.app.store.role(self.role("Developer")["id"]), self.app.store.task(tid))
+        self.assertIn("pve1 at 192.168.1.5", prompt)
 
     def test_budget_holds_task_until_approved(self):
         r = self.role("Ops")

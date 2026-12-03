@@ -113,7 +113,7 @@ class App:
                 "max_attempts": s.get("max_attempts", 3), "task_minutes": s.get("task_minutes", 30),
                 "rollback": s.get("rollback_note", ""),
                 "meeting_on": s.get("meeting_on", True), "phase_gate": s.get("phase_gate", True),
-                "auto_merge_projects": s.get("auto_merge_projects", True), "meeting_time": s.get("meeting_time", "08:30"),
+                "auto_merge_projects": s.get("auto_merge_projects", True), "setup_notes": s.get("setup_notes", ""), "meeting_time": s.get("meeting_time", "08:30"),
                 "briefing": self.engine.latest_briefing(), "meeting_busy": getattr(self.engine, "_meeting_busy", False),
                 "meeting_error": s.get("meeting_error", ""),
                 "vault_locked": self.vault.locked, "vault_expiring": self.vault.expiring()}
@@ -445,6 +445,8 @@ def make_handler(app):
                             s.set(key, max(lo, min(hi, int(body[key]))))
                         except (TypeError, ValueError):
                             return self._send(400, {"error": "Use a whole number."})
+                if "setup_notes" in body:
+                    s.set("setup_notes", str(body["setup_notes"])[:8000])
                 for key in ("phase_gate", "auto_merge_projects"):
                     if key in body:
                         s.set(key, bool(body[key]))

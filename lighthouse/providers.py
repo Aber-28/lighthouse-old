@@ -371,6 +371,12 @@ def run_codex(prompt, cwd, model="", access="safe", session="", on_event=None, p
             out["session"] = ev["thread_id"]
         elif kind == "item.started" and item.get("type") == "command_execution":
             on_event and on_event("tool", f"run {item.get('command', '')}"[:300])
+        elif kind == "item.completed" and item.get("type") == "command_execution":
+            code = item.get("exit_code")
+            if code not in (0, None) or item.get("status") == "failed":
+                tail = (item.get("aggregated_output") or "").strip().splitlines()[-3:]
+                on_event and on_event("error", (f"command failed (exit {code}): {item.get('command', '')}"
+                                                + (" | " + " / ".join(tail) if tail else ""))[:600])
         elif kind == "item.completed" and item.get("type") == "agent_message":
             out["text"] = item.get("text") or out["text"]
             on_event and on_event("say", (item.get("text") or "")[:600])
@@ -461,6 +467,15 @@ def run_mock(prompt, cwd, model="", access="safe", session="", on_event=None, pr
     if "you are helping plan a project" in lower:
         return {"text": 'My part:\n1. Check the router.\n```lighthouse-status\n{"state": "done"}\n```', "session": "s",
                 "cost": 0.01, "tokens": 5}
+    if "route-me" in lower and "passed this task" not in lower and "from lead" not in lower:
+        return {"text": 'Ops should do this.\n```lighthouse-route\n{"role": "Ops", "details": "Check it on the box."}\n```',
+                "session": "s", "cost": 0.01, "tokens": 5}
+    if "fact-me" in lower:
+        return {"text": 'Noted.\n```lighthouse-fact\n{"fact": "Proxmox host: pve1 at 192.168.1.5"}\n```\n'
+                        '```lighthouse-status\n{"state": "done"}\n```', "session": "s", "cost": 0.01, "tokens": 5}
+    if "teammates you handed work to" in lower or "their reports:" in lower:
+        return {"text": 'Here is the answer: the script is written.\n```lighthouse-status\n{"state": "done"}\n```',
+                "session": "s", "cost": 0.01, "tokens": 5}
     if "the person sent you a message" in lower or "reply to their latest message" in lower:
         text = 'Got your message. Here is my answer.\n```lighthouse-status\n{"state": "done"}\n```'
     elif "the person replied" in lower:

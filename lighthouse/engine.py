@@ -15,7 +15,8 @@ from .projects import ProjectsMixin, steps_of
 from . import gitops, names, providers
 from .providers import ProviderError, runner
 
-BLOCK = re.compile(r"```(lighthouse-task|lighthouse-status|lighthouse-hire|lighthouse-secret|lighthouse-plan|lighthouse-helpers)\s*\n(.*?)```", re.S)
+BLOCK = re.compile(r"```(lighthouse-task|lighthouse-status|lighthouse-hire|lighthouse-secret|lighthouse-plan|lighthouse-helpers|lighthouse-route|lighthouse-fact)\s*\n(.*?)```", re.S)
+EXTRA_BLOCK = re.compile(r"```(lighthouse-route|lighthouse-fact)\s*\n(.*?)```", re.S)
 PROJECT_BLOCK = re.compile(r"```(lighthouse-plan|lighthouse-helpers)\s*\n(.*?)```", re.S)
 OTHER = {"claude": "codex", "codex": "claude"}
 NAMES = {"claude": "Claude Code", "codex": "Codex"}
@@ -62,6 +63,23 @@ def parse_everything(text):
             status = data
     clean = BLOCK.sub("", text or "").strip()
     return clean, handoffs, hires, status, asks
+
+
+def extra_blocks(text):
+    """The route block (pass this same task to a teammate) and fact blocks (things to remember about your setup)."""
+    route, facts = None, []
+    for kind, body in EXTRA_BLOCK.findall(text or ""):
+        try:
+            data = json.loads(body)
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        if kind == "lighthouse-route" and data.get("role"):
+            route = data
+        elif kind == "lighthouse-fact" and str(data.get("fact", "")).strip():
+            facts.append(str(data["fact"]).strip()[:300])
+    return route, facts
 
 
 # Three access levels, set per agent with a slider. Older versions used "full" and "safe".
@@ -410,6 +428,7 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
     def tick(self):
         """Start the next queued task for every role that is free, and close projects whose work is all done."""
         self.project_tick()
+        self.waiting_tick()
         if self.paused:
             return
         providers.TIMEOUT = max(5, int(self.store.get("task_minutes", 30))) * 60
@@ -595,6 +614,7 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
             resuming = bool(task["answer"] and task["session"] and same_ai and not switched_note)
             prompt = self.resume_prompt(task) if resuming else self.prompt(role, task, branch, switched_note)
             self.store.log(tid, "start", f"{role['name']} is working on it with {NAMES[provider]}"
+                           + (" (look-only)" if access == "readonly" else "")
                            + (" (continuing)" if resuming else "") + (f". {switched_note}." if switched_note else ""))
             try:
                 result = runner(provider)(
@@ -636,12 +656,21 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
         if planning and handoffs:
             self.store.log(tid, "plan", "Hand-offs ignored: nothing starts until you approve the plan")
             handoffs = []
+        from .vault import scrub
+        route, facts = extra_blocks(scrub(result["text"], self.vault.values() if self.vault else []))
+        self.remember_facts(role, tid, facts)
+        state0 = (status or {}).get("state", "done")
+        if route and task["kind"] == "work" and not planning and state0 not in ("needs-you", "needs_you", "blocked") \
+                and not asks and self.route(role, task, route, text):
+            return
+        made = []
         for h in handoffs:
             target = self.store.role_by_name(str(h.get("role", ""))) or role
             hold = self.runaway(tid)
             new_id = self.store.add_task(str(h["title"])[:200], str(h.get("details", "")), target["id"], parent_id=tid,
                                          status="needs_you" if hold else "queued", question=hold)
             self.store.log(tid, "handoff", f"Handed task #{new_id} to {target['name']}: {h['title']}")
+            made.append(new_id)
             if hold:
                 self.store.log(new_id, "ask", hold)
         for h in ([] if task["kind"] == "project" and planning else hires):
@@ -677,9 +706,72 @@ Plain, simple English. No code, commands or file paths. Under 220 words. Reply w
         elif task["kind"] == "project" and (handoffs or hires or self.store.descendants(tid)):
             self.store.update_task(tid, status="active", question="", **fields)
             self.store.log(tid, "plan", "Plan made and work handed out")
+        elif made and task["kind"] == "work":
+            # Don't call it done yet: when the teammates finish, this task gets their results and gives you the answer.
+            payload = dict(self.store.task(tid)["payload"], waiting_for=made)
+            self.store.update_task(tid, status="waiting", question="", payload=payload, **fields)
+            self.store.log(tid, "handoff", "Waiting for teammates; the answer comes back here")
         else:
             self.store.update_task(tid, status="done", question="", **fields)
             self.store.log(tid, "done", "Finished")
+
+    # One task, one place: passing a whole task on keeps it the same task
+    MAX_ROUTES = 3
+
+    def route(self, role, task, r, text):
+        target = self.store.role_by_name(str(r.get("role", ""))) or self.role_by_title(str(r.get("role", "")))
+        routes = int(task["payload"].get("routes", 0))
+        if not target or target["id"] == role["id"] or routes >= self.MAX_ROUTES:
+            self.store.log(task["id"], "handoff", f"Couldn't pass it to \"{r.get('role')}\"" +
+                           (" (passed on too many times already)" if routes >= self.MAX_ROUTES else ""))
+            return False
+        brief = str(r.get("details", "")).strip()[:6000]
+        details = task["details"] + (f"\n\n**From {role['name']} ({role['title']}):** {brief}" if brief else "")
+        payload = {k: v for k, v in task["payload"].items() if k not in ("attempts", "last_error", "retry_ask")}
+        payload.update(routes=routes + 1, routed_from=(payload.get("routed_from") or []) + [role["id"]])
+        self.store.update_task(task["id"], role_id=target["id"], details=details.strip(), status="queued", question="",
+                               answer="", session="", provider_used="", output="", branch="", payload=payload)
+        self.store.log(task["id"], "handoff", f"{role['name']} passed this task to {target['name']}" +
+                       (f": {text[:200]}" if text else ""))
+        return True
+
+    def waiting_tick(self):
+        """Tasks waiting for the work they handed out: when it's all finished, they continue with the results."""
+        for row in self.store.tasks_with_status("waiting"):
+            t = self.store.task(row["id"])
+            ids = t["payload"].get("waiting_for")
+            if not ids:
+                continue
+            kids = [self.store.task(i) for i in ids]
+            if any(k and k["status"] not in ("done", "failed", "cancelled") for k in kids):
+                continue
+            parts = []
+            for k in kids:
+                if not k:
+                    continue
+                who = self.store.role(k["role_id"])
+                parts.append(f"## {k['title']} ({who['name'] if who else 'nobody'}, "
+                             f"{'finished' if k['status'] == 'done' else 'stopped'})\n{(k['output'] or '(no report)')[:3000]}")
+            payload = {key: v for key, v in t["payload"].items() if key != "waiting_for"}
+            self.store.update_task(t["id"], status="queued", payload=payload,
+                                   answer="Teammates:\n\n" + "\n\n".join(parts))
+            self.store.log(t["id"], "start", "The teammates finished; putting their results together")
+
+    # What the team knows about your setup (shared by every agent)
+    def setup_notes(self):
+        return str(self.store.get("setup_notes", "") or "")
+
+    def remember_facts(self, role, tid, facts):
+        if not facts:
+            return
+        notes = self.setup_notes()
+        have = {l.strip("- ").split(" (from ")[0].lower() for l in notes.splitlines()}
+        new = [f for f in facts if f.lower() not in have]
+        if not new:
+            return
+        notes = (notes.rstrip() + "\n" if notes.strip() else "") + "\n".join(f"- {f}" for f in new)
+        self.store.set("setup_notes", notes[-8000:])
+        self.store.log(tid, "skill", f"{role['name']} noted for the team: " + "; ".join(new)[:300])
 
     def project_root(self, task):
         cur, n = task, 0
@@ -1021,6 +1113,10 @@ or, if it needs fixing, {{"state": "done", "verdict": "changes", "notes": "exact
         history = ""
         if task["answer"].startswith("Review:"):
             history = f"\nYou already did this task once. {task['answer'][len('Review: '):]}\nFix that.\n"
+        elif task["answer"].startswith("Teammates:"):
+            history = (f"\nYou handed parts of this to teammates earlier. What you reported then:\n{(task['output'] or '')[:2000]}\n"
+                       f"\nThey have finished. Their reports:\n{task['answer'][len('Teammates:'):].strip()}\n"
+                       "Now finish the task: give the person the actual answer, from their results.\n")
         elif task["answer"].startswith("Chat:"):
             thread = "\n".join(f"- {m['who']}: {m['text'][:1500]}" for m in (task["payload"].get("chat") or [])[-12:])
             history = (f"\nYou worked on this before. What you reported:\n{(task['output'] or '(nothing)')[:3000]}\n"
@@ -1038,8 +1134,16 @@ or, if it needs fixing, {{"state": "done", "verdict": "changes", "notes": "exact
             theme = names.theme_hint(*self.name_choice())
             lead = f"""
 # You are the Lead
-- Turn the person's goal into a short plan and hand each part to the teammate who fits best (lighthouse-task
-  blocks). Do small coordination yourself, but leave specialist work to specialists.
+- First check the request has what's needed (which machine, its address, what "done" looks like). Look in what
+  the team knows about the setup (below) and the vault list. If something essential is still missing, ask the
+  person now (status needs-you) rather than passing on a task that can't succeed.
+- A small task: do it yourself, or pass the WHOLE task to the one teammate who fits, which keeps it the same task
+  (no new task is made, and their answer comes back on it):
+```lighthouse-route
+{{"role": "their name", "details": "anything they should know, in a few lines"}}
+```
+- Bigger work with separate parts: hand each part to the teammate who fits best (lighthouse-task blocks). This
+  task then waits for them and you get their results to give the person the final answer.
 - If nobody on the team fits a part, propose a hire. The person approves every hire:
 ```lighthouse-hire
 {{"title": "Network Engineer", "job": "one line on what they do", "provider": "claude or codex", "why": "one plain sentence"{', "name": "a name from ' + theme + '"' if theme else ''}}}
@@ -1063,6 +1167,10 @@ or, if it needs fixing, {{"state": "done", "verdict": "changes", "notes": "exact
             profile += (f"\n# Latest team briefing (from {brief['by']}, "
                         f"{time.strftime('%a %d %b %H:%M', time.localtime(brief['at']))})\n{brief['text'][:1800]}\n")
         extra = (f"\n# From the person (always follow this)\n{role['extra'].strip()}\n" if role["extra"].strip() else "")
+        notes = self.setup_notes().strip()
+        profile += (f"\n# What the team knows about the person's setup\n{notes[-4000:]}\n" if notes else
+                    "\n# What the team knows about the person's setup\n(Nothing yet. Ask for what you need, and save "
+                    "lasting facts with lighthouse-fact blocks.)\n")
         keeper = self.keeper_prompt(role, task) if "payload" in task else ""
         return f"""You are {role['name']}, the {role['title']} in a small AI team run by Lighthouse. Your job: {role['job']}.
 This folder is your own workspace and is kept between tasks.
@@ -1079,6 +1187,19 @@ Read any that fit before you start, and follow them.
 {history}
 # Rules
 - {safety}{git}
+- Be useful, not helpless. Before you start, check what you know: your profile, what the team knows about the
+  setup (above), your skills and notes, and `lh-keeper list` for logins you can use. If you still lack something
+  essential (an address, which machine, a login, a choice only the person can make), ask them: status needs-you
+  with clear, numbered questions, all at once, and say what you'll do with the answers. Never guess an address
+  or a password, and don't give up with "I couldn't".
+- If something fails (a command, a tool, a connection), find out why and try another way. If you still can't,
+  tell the person the actual problem in one plain line and what you need from them (status needs-you).
+- Use "done" only when you actually did what was asked. If you couldn't, it is needs-you, never done.
+- When the person tells you a lasting fact about their setup (a machine's address, what runs where, how things
+  are connected; never a password or key), save it for the whole team with one block per fact:
+```lighthouse-fact
+{{"fact": "Proxmox host: pve1 at 192.168.1.5 (web UI on port 8006)"}}
+```
 - Never change, stop or restart Lighthouse itself: its program folder ({self_dir}), its data folder ({self.home})
   apart from your own workspace, or the lighthouse service. If you truly need to (for example to fix a bug in
   Lighthouse), stop and ask first (status needs-you) and say it is about Lighthouse itself.
@@ -1111,6 +1232,13 @@ Read any that fit before you start, and follow them.
 
 Make those fixes in this folder (same branch), update the handover note, and end with a short plain-English
 summary and one lighthouse-status block."""
+        if task["answer"].startswith("Teammates:"):
+            return f"""The teammates you handed work to on task #{task['id']} have finished. Their reports:
+{task['answer'][len('Teammates:'):].strip()}
+
+Now finish the task: give the person the actual answer they asked for, built from these results (don't just say
+who did what). If something is still missing, say exactly what and ask them (status needs-you). Same rules as
+before: plain simple English, easy to scan, and end with one lighthouse-status block."""
         if task["answer"].startswith("Chat:"):
             return f"""The person sent you a message about task #{task['id']}:
 {task['answer'][len('Chat: '):]}

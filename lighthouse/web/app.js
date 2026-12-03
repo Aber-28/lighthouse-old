@@ -343,7 +343,7 @@ function render() {
           ${KIND[t.kind] ? `<span class="tag kind">${KIND[t.kind]}</span>` : ''}
           ${projectOf(t) ? `<span class="tag kind" title="Part of this project">${esc(projectOf(t).title.slice(0, 24))}</span>` : ''}
           ${t.status === 'review' ? '<span class="tag kind">In review</span>' : ''}
-          ${t.status === 'waiting' ? '<span class="tag kind" title="Starts when the steps before it are done">Waiting</span>' : ''}
+          ${t.status === 'waiting' ? (t.payload?.waiting_for ? '<span class="tag kind" title="The answer comes back here when they finish">Waiting for teammates</span>' : '<span class="tag kind" title="Starts when the steps before it are done">Waiting</span>') : ''}
           ${t.status === 'held' ? '<span class="tag warn" title="You took over the project">On hold</span>' : ''}
           ${t.status === 'failed' ? '<span class="tag bad">Stopped</span>' : ''}
           ${t.cost ? `<span class="mono small muted">${money(t.cost)}</span>` : ''}
@@ -440,7 +440,7 @@ async function showDetail(id, quiet) {
       ${t.cost ? `<span class="mono">${money(t.cost)}</span>` : ''}${proj ? `<button class="link small" data-project="${proj.id}">Project: ${esc(proj.title)}</button>` : t.parent_id ? `<span>from #${t.parent_id}</span>` : ''}</div>
     ${t.question && t.status === 'needs_you' ? `<h4>Question for you</h4>${mdBox(t.question)}` : ''}
     ${t.status === 'held' ? '<p class="notice-inline small">On hold: you took over this project. It continues when you hand it back.</p>' : ''}
-    ${t.status === 'waiting' ? '<p class="notice-inline small">Waiting: it starts by itself when the steps before it are done.</p>' : ''}
+    ${t.status === 'waiting' ? `<p class="notice-inline small">${t.payload?.waiting_for ? `Waiting for teammates (${t.payload.waiting_for.map((i) => '#' + i).join(', ')}). When they finish, ${esc(roleName(t.role_id))} puts their results together and the answer appears here.` : 'Waiting: it starts by itself when the steps before it are done.'}</p>` : ''}
     <h4>${t.status === 'failed' ? 'What happened' : 'Result'}</h4>${t.output ? plain(t.output) : `<p class="muted">${t.status === 'done' ? 'No summary.' : 'Not finished yet.'}</p>`}
     ${changing ? `<div class="form change-form"><h4>Change the task</h4>
         <label>What needs doing? <input data-keep="ct-${t.id}" maxlength="200" value="${esc(t.title)}"></label>
@@ -936,6 +936,9 @@ function settingsSection(tab) {
       <td>${backupCell(r)}</td></tr>`).join('')}
     </tbody></table>
     <div class="row gap8" style="margin-top:8px"><button class="ghost" data-all-auto>Set everyone to Auto</button></div>
+    <h4>What the team knows about your setup</h4>
+    <p class="small muted">Every agent reads this before each task, so they don't have to ask again. Agents add facts here when you tell them something (like where your Proxmox host is). Add or fix anything yourself. Never put passwords here: those go in the Vault.</p>
+    <textarea id="s-notes" rows="6" class="note" style="width:100%" placeholder="- Proxmox host: pve1 at 192.168.1.5 (web UI on 8006)&#10;- NAS: Synology at nas.local&#10;- Home Assistant: 192.168.1.20">${esc(pending.settings.setup_notes ?? s.setup_notes ?? '')}</textarea>
     <h4>Projects</h4>
     <label class="check"><input type="checkbox" id="s-phase-gate" ${(pending.settings.phase_gate ?? s.phase_gate) ? 'checked' : ''}> Ask me before each new phase starts</label>
     <p class="hint">You always approve the plan first. With this off, phases follow each other without asking.</p>
@@ -1211,6 +1214,7 @@ document.addEventListener('input', (ev) => {
   const id = ev.target.id;
   if (id === 's-attempts') pending.settings.max_attempts = +ev.target.value;
   else if (id === 's-meet-on') pending.settings.meeting_on = ev.target.checked;
+  else if (id === 's-notes') pending.settings.setup_notes = ev.target.value;
   else if (id === 's-phase-gate') pending.settings.phase_gate = ev.target.checked;
   else if (id === 's-auto-merge') pending.settings.auto_merge_projects = ev.target.checked;
   else if (id === 's-meet-time') pending.settings.meeting_time = ev.target.value;

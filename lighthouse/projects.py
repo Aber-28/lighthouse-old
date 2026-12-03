@@ -437,7 +437,7 @@ class ProjectsMixin:
                 changed = True
         for st in phases[i]["steps"]:
             t = self.store.task(st["task"]) if st.get("task") else None
-            if t and t["status"] == "waiting":
+            if t and t["status"] == "waiting" and not t["payload"].get("waiting_for"):
                 deps = [self._step_state(by_id[a]) for a in st["after"] if a in by_id]
                 if all(d in ("done", "skipped") for d in deps):
                     self.store.update_task(t["id"], status="queued")
@@ -542,7 +542,8 @@ class ProjectsMixin:
         for k in self.store.descendants(tid):
             if k["status"] == "held":
                 t = self.store.task(k["id"])
-                self.store.update_task(k["id"], status="waiting" if t["payload"].get("step") else "queued")
+                waits = t["payload"].get("step") or t["payload"].get("waiting_for")
+                self.store.update_task(k["id"], status="waiting" if waits else "queued")
                 self.store.log(k["id"], "you", "Released: work continues")
 
     def change_project(self, tid, note, title=None, details=None):
