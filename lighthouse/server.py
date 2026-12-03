@@ -18,6 +18,7 @@ from .names import THEMES
 from .providers import CLI_NAMES, SIGN_IN_HELP, signin
 from .store import Store
 from .tools import Tools
+from .updater import Updater
 
 WEB = os.path.join(os.path.dirname(__file__), "web")
 STATIC = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
@@ -88,7 +89,8 @@ class App:
         self.token = access_token(home)
         self.store = Store(os.path.join(home, "lighthouse.db"))
         self.engine = Engine(self.store, home)
-        self.tools = Tools()
+        self.tools = Tools(home)
+        self.updater = Updater()
 
     def setup(self):
         s = self.store
@@ -112,7 +114,7 @@ class App:
                 "providers": {k: {**provider_info(k), "job": self.tools.view(k),
                                   "limited_until": self.engine.limited.get(k) if self.engine.limited_now(k) else None}
                               for k in CLI_NAMES},
-                "running": list(busy), "setup": self.setup()}
+                "running": list(busy), "setup": self.setup(), "update": self.updater.info}
 
 
 INSTALL_HELP = {
@@ -273,6 +275,14 @@ def make_handler(app):
                 s.drop_session()  # sign out everywhere else
                 extra = {} if self._local() else {"Set-Cookie": self._new_session()}
                 return self._send(200, {"ok": True}, extra=extra)
+            if path == "/api/update/check":
+                return self._send(200, app.updater.check())
+            if path == "/api/update/apply":
+                try:
+                    app.updater.apply(e)
+                except RuntimeError as err:
+                    return self._send(400, {"error": str(err)})
+                return self._send(200, {"ok": True})
             if path == "/api/logout":
                 s.drop_session(self._cookie("lh_session"))
                 return self._send(200, {"ok": True}, extra={"Set-Cookie": "lh_session=; Path=/; Max-Age=0"})
@@ -374,6 +384,7 @@ def serve(port=7788, lan=False):
     home = home_dir()
     app = App(home, lan)
     app.engine.start()
+    app.updater.background()
     host = "0.0.0.0" if lan else "127.0.0.1"
     httpd = ThreadingHTTPServer((host, port), make_handler(app))
     httpd.daemon_threads = True

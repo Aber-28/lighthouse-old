@@ -218,3 +218,7 @@ details > summary { cursor: pointer; }
 .signin button { width: 100%; }
 #settings h3 { margin: 0 0 4px; font-size: 1.25rem; }
 #settings .choices { grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); }
+button.icon { position: relative; }
+.dot { position: absolute; top: 5px; right: 5px; width: 9px; height: 9px; border-radius: 50%; background: var(--hot); border: 2px solid var(--panel); }
+#update h3 { margin: 0 0 6px; font-size: 1.25rem; }
+#update ul { margin: 6px 0 10px; padding-left: 18px; }

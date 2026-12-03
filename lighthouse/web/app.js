@@ -78,6 +78,8 @@ const KIND = { review: 'Review', hire: 'Hire' };
 
 function render() {
   $('#version').textContent = 'v' + state.version;
+  $('#update-dot').hidden = !state.update?.available;
+  $('#open-update').title = state.update?.available ? `Version ${state.update.latest} is ready` : 'Check for updates';
   $('#providers').innerHTML = providerPills();
   const problems = Object.values(state.providers).filter((p) => !p.ok);
   const none = Object.values(state.providers).every((p) => !p.ok);
@@ -357,6 +359,50 @@ async function wizardNext(dir) {
   lastJson = ''; await refresh(); renderWizard();
 }
 
+// Updates: check GitHub, download, restart, then reload this page.
+let updating = null;   // null | 'checking' | 'downloading' | 'restarting'
+function renderUpdate(err) {
+  const u = state.update || {};
+  let html = '<h3>Updates</h3>';
+  if (updating === 'checking') html += `<p>Checking GitHub for a newer version…</p>${bar(null)}`;
+  else if (updating === 'downloading') html += `<p><b>Downloading version ${esc(u.latest)}…</b></p>${bar(null)}`;
+  else if (updating === 'restarting') html += `<p><b>Restarting Lighthouse…</b></p>${bar(null)}<p class="small muted">The page reloads by itself in a few seconds.</p>`;
+  else if (u.error) html += `<p class="error">${esc(u.error)}</p><button class="primary" data-update-check>Try again</button>`;
+  else if (u.available) {
+    const busy = state.roles.filter((r) => r.working_on).length;
+    html += `<p>Version <b>${esc(u.latest)}</b> is ready (you have ${esc(u.current)}).</p>
+      ${u.changes?.length ? `<p class="small muted">What's new:</p><ul>${u.changes.map((c) => `<li>${esc(c)}</li>`).join('')}</ul>` : ''}
+      ${busy ? `<p class="small">${busy} agent${busy > 1 ? 's are' : ' is'} working right now. Their tasks start again after the update.</p>` : ''}
+      <button class="primary" data-update-apply>Update now</button>`;
+  } else html += `<p class="success">✓ You're on the latest version (${esc(u.current || state.version)}).</p>
+      <p class="small muted">Checked ${u.checked ? ago(u.checked) : 'just now'}.</p><button class="ghost" data-update-check>Check again</button>`;
+  if (err) html += `<p class="error">${esc(err)}</p>`;
+  $('#update').innerHTML = html;
+  $('#update-close').hidden = updating === 'downloading' || updating === 'restarting';
+}
+
+async function checkUpdate() {
+  updating = 'checking'; renderUpdate();
+  try { state.update = await api('/api/update/check', {}); } catch (e) { updating = null; return renderUpdate(e.message); }
+  updating = null; renderUpdate(); render();
+}
+
+async function applyUpdate() {
+  const from = state.version;
+  updating = 'downloading'; renderUpdate();
+  try { await api('/api/update/apply', {}); } catch (e) { updating = null; return renderUpdate(e.message); }
+  updating = 'restarting'; renderUpdate();
+  const started = Date.now();
+  const poll = async () => {
+    try {
+      const r = await fetch('/api/state', { cache: 'no-store' });
+      if (r.ok) { const st = await r.json(); if (st.version !== from || Date.now() - started > 8000) return location.reload(); }
+    } catch (e) { /* down while restarting */ }
+    if (Date.now() - started < 120000) setTimeout(poll, 1500); else { updating = null; renderUpdate('Lighthouse did not come back. Check it on the server with: lighthouse status'); }
+  };
+  setTimeout(poll, 2500);
+}
+
 // Settings
 function renderSettings() {
   const s = state.setup;
@@ -445,6 +491,9 @@ document.addEventListener('click', async (ev) => {
   try {
     if (el.id === 'new-task') openTaskForm();
     else if (el.id === 'new-role') openRoleForm();
+    else if (el.id === 'open-update') { renderUpdate(); $('#update-dialog').showModal(); checkUpdate(); }
+    else if ('updateCheck' in d) checkUpdate();
+    else if ('updateApply' in d) { el.disabled = true; applyUpdate(); }
     else if (el.id === 'open-settings') { $('#settings').dataset.last = ''; renderSettings(); $('#settings-dialog').showModal(); }
     else if (d.role) openRoleForm(roleById(+d.role));
     else if (d.task) showDetail(+d.task);

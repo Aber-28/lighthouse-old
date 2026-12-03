@@ -8,6 +8,7 @@ Sign-in is done in the browser, so it also works from another device:
   Codex:       `codex login --device-auth` prints a link and a one-time code to enter there
 """
 
+import json
 import os
 import platform
 import re
@@ -54,11 +55,27 @@ def login_args(cli):
 
 
 class Tools:
-    """One job at a time per CLI: an install or a sign-in, with its live output."""
+    """One job at a time per CLI: an install or a sign-in, with its live output.
 
-    def __init__(self):
+    What Lighthouse installs or signs in is written to ~/.lighthouse/installed.json, so the uninstaller can
+    remove exactly that and leave alone anything you had set up yourself."""
+
+    def __init__(self, home=None):
         self.jobs = {}
         self.lock = threading.Lock()
+        self.record_path = os.path.join(home, "installed.json") if home else None
+
+    def record(self, cli, what):
+        if not self.record_path:
+            return
+        try:
+            with open(self.record_path) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = {}
+        data.setdefault(cli, {})[what] = True
+        with open(self.record_path, "w") as f:
+            json.dump(data, f, indent=1)
 
     def view(self, cli):
         j = self.jobs.get(cli)
@@ -127,6 +144,10 @@ class Tools:
         if proc.returncode == 0:
             job["status"] = "done"
             job["progress"] = 100.0
+            if job["kind"] == "install" and not job.get("had_it"):
+                self.record(cli, "installed")
+            elif job["kind"] == "login":
+                self.record(cli, "signed_in")
         else:
             job["status"] = "failed"
             job["error"] = explain(job["log"], proc.returncode)
@@ -135,7 +156,11 @@ class Tools:
         cmd = install_cmd(cli)
         if not cmd:
             return False, f"This computer's processor ({platform.machine()}) has no ready-made Codex download."
-        return self._start(cli, "install", cmd, shell=True)
+        had_it = bool(providers.find(cli))
+        ok, err = self._start(cli, "install", cmd, shell=True)
+        if ok:
+            self.jobs[cli]["had_it"] = had_it
+        return ok, err
 
     def login(self, cli):
         args = login_args(cli)
