@@ -202,18 +202,23 @@ function render() {
   $('#signin').innerHTML = none ? `<p><b>No AI is ready yet.</b> Click Claude Code or Codex above to install it and sign in. Agents only ever use your own sign-in, never API keys.</p>` : '';
   void problems;
 
+  // One compact line per agent; the details show when you hover over it (or reach it with the keyboard).
   $('#roles').innerHTML = state.roles.map((r) => {
     const pct = r.budget > 0 ? Math.min(100, (r.spent / r.budget) * 100) : 0;
-    const status = r.working_on ? `Working on #${r.working_on}` : 'Idle';
-    const named = r.name.toLowerCase() !== r.title.toLowerCase();
-    return `<button class="card role" data-role="${r.id}" title="Click to rename or change ${esc(r.name)}">
-      <div class="row between"><span class="row gap8">${avatarImg(r)}<span class="role-name">${esc(r.name)} ${r.is_lead ? '<span class="lead-badge">LEAD</span>' : ''}</span></span><span class="muted small">${status}</span></div>
-      ${named ? `<div class="role-title">${esc(r.title)}</div>` : ''}
-      <div class="muted small">${esc(r.job)}</div>
-      ${r.budget > 0 ? `<div class="bar"><div style="width:${pct}%" class="${pct >= 100 ? 'over' : ''}"></div></div>
-      <div class="row between small muted"><span>Est. spend / budget</span><span class="mono">${money(r.spent)} / ${money(r.budget)}</span></div>` : ''}
-      <div class="small muted">${r.provider === 'auto' && r.model === 'auto' ? 'Auto AI and model' : `${AI[r.provider]} ${esc(modelLabel(r.provider, r.model) || 'Default')}`} · ${ACCESS[levelOf(r)]}${r.access === 'inherit' ? '' : ' (own)'} · ${r.skills} skill${r.skills === 1 ? '' : 's'}${r.review ? ' · reviewed' : ''}</div>
-    </button>`;
+    const working = !!r.working_on;
+    return `<div class="role-wrap"><button class="role-line" data-role="${r.id}" aria-describedby="role-more-${r.id}">
+        ${avatarImg(r)}<span class="role-name">${esc(r.name)}</span>${r.is_lead ? '<span class="lead-badge">LEAD</span>' : ''}
+        <span class="role-state ${working ? 'on' : ''}"><i aria-hidden="true"></i>${working ? 'Working' : 'Idle'}</span>
+      </button>
+      <div class="role-more" role="tooltip" id="role-more-${r.id}">
+        <b>${esc(r.name)}</b>${r.name.toLowerCase() !== r.title.toLowerCase() ? ` · ${esc(r.title)}` : ''}
+        <p>${esc(r.job)}</p>
+        ${working ? `<p class="small">Working on task #${r.working_on}</p>` : ''}
+        <p class="small muted">${r.provider === 'auto' && r.model === 'auto' ? 'Auto AI and model' : `${AI[r.provider]} ${esc(modelLabel(r.provider, r.model) || 'Default')}`} · ${ACCESS[levelOf(r)]}${r.access === 'inherit' ? '' : ' (own)'} · ${r.skills} skill${r.skills === 1 ? '' : 's'}${r.review ? ' · reviewed' : ''}</p>
+        ${r.budget > 0 ? `<div class="bar"><div style="width:${pct}%" class="${pct >= 100 ? 'over' : ''}"></div></div>
+        <p class="small muted">Est. spend ${money(r.spent)} of ${money(r.budget)} this month</p>` : ''}
+        <p class="small muted">Click to change, see their profile and skills.</p>
+      </div></div>`;
   }).join('') || '<p class="muted">No agents yet.</p>';
 
   drawProjects();

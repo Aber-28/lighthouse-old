@@ -291,3 +291,19 @@ table.models select { width: 100%; min-height: 30px; padding: 3px 6px; border: v
 .tag.with-pic { display: inline-flex; align-items: center; gap: 4px; padding-left: 2px; }
 .agent-head { display: flex; gap: 12px; align-items: center; margin-bottom: 6px; }
 .agent-head .dialog-title { margin: 0 0 4px; }
+/* Team list: one line per agent, details on hover */
+#roles { display: flex; flex-direction: column; gap: 3px; }
+.role-wrap { position: relative; }
+.role-line { display: flex; align-items: center; gap: 8px; width: 100%; padding: 5px 8px; background: var(--panel); border: var(--border) solid var(--line); border-radius: var(--radius); cursor: pointer; text-align: left; }
+.role-line:hover { border-color: var(--line2); }
+.role-line .avatar { width: 24px; height: 24px; }
+.role-line .role-name { font-weight: 650; font-size: .95rem; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.role-state { display: inline-flex; align-items: center; gap: 5px; font-size: .8rem; color: var(--muted); }
+.role-state i { width: 7px; height: 7px; border-radius: 50%; background: var(--line2); }
+.role-state.on { color: var(--ok); font-weight: 650; }
+.role-state.on i { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 25%, transparent); }
+.role-more { display: none; position: absolute; left: calc(100% + 8px); top: 0; z-index: 20; width: 280px; padding: 10px 12px; background: var(--panel); border: var(--border) solid var(--line2); border-radius: var(--radius); box-shadow: 0 8px 24px rgba(0,0,0,.18); }
+.role-more p { margin: 5px 0 0; }
+.role-wrap:hover .role-more, .role-line:focus-visible + .role-more { display: block; }
+@media (max-width: 900px) { .role-more { left: 0; top: calc(100% + 4px); width: 100%; } }
+.col-roles { max-width: 230px; }
