@@ -252,6 +252,19 @@ class LighthouseTest(unittest.TestCase):
         self.assertEqual((pr.USAGE["codex"]["session"]["pct"], pr.USAGE["codex"]["week"]["pct"]), (12.5, 40.0))
         self.assertEqual(pr._codex_limits({"payload": {"type": "token_count", "rate_limits": {"primary": {}}}}), {"primary": {}})
 
+    def test_models(self):
+        from lighthouse.engine import guess_difficulty
+        self.assertEqual(guess_difficulty({"title": "Debug the backup script", "details": ""}), "hard")
+        self.assertEqual(guess_difficulty({"title": "Summarise the logs", "details": ""}), "simple")
+        r = self.role("Developer")
+        self.assertEqual((r["provider"], r["model"], r["backup_model"]), ("claude", "opus", "high"))
+        self.call(f"/api/roles/{r['id']}/models", {"provider": "codex", "model": "auto", "backup_model": "opus"})
+        r = self.role("Developer")
+        self.assertEqual((r["provider"], r["model"], r["backup_model"]), ("codex", "auto", "opus"))
+        t = {"id": 0, "title": "Summarise the logs", "details": "", "payload": {"difficulty": "simple"}}
+        self.assertEqual(self.app.engine.model_for(r, t, "codex"), "low")
+        self.assertEqual(self.app.engine.model_for(r, t, "claude"), "opus")
+
     def test_parse_blocks(self):
         text = 'Hi\n```lighthouse-task\n{"role":"Ops","title":"t"}\n```\n```lighthouse-status\n{"state":"done"}\n```'
         clean, handoffs, status = parse_blocks(text)

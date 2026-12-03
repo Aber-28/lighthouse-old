@@ -254,3 +254,8 @@ button.icon { position: relative; }
 .meter.bad .m-bar i { background: var(--bad); }
 .meter.bad .m-pct { color: var(--bad); font-weight: 700; }
 .m-pct { font-family: var(--mono); min-width: 2.6em; }
+table.models { width: 100%; border-collapse: collapse; font-size: .9rem; }
+table.models th { text-align: left; font-size: .78rem; color: var(--muted); font-weight: 600; padding: 4px 6px; border-bottom: 1px solid var(--line); }
+table.models td { padding: 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+table.models select { width: 100%; min-height: 30px; padding: 3px 6px; border: var(--border) solid var(--line2); border-radius: var(--radius); background: var(--bg); }
+#settings-dialog { width: min(720px, calc(100vw - 24px)); }

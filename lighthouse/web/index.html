@@ -77,8 +77,10 @@
     <label>What they do <input name="job" maxlength="300" placeholder="Looks after the home network, VLANs and the firewall"></label>
     <div class="row">
       <label>AI <select name="provider"><option value="claude">Claude Code</option><option value="codex">Codex</option></select></label>
-      <label>Model <input name="model" placeholder="default"></label>
+      <label>Model <select name="model"></select></label>
+      <label><span>Backup on <span class="other-ai">Codex</span></span> <select name="backup_model"></select></label>
     </div>
+    <p class="hint">The backup is used when the other AI takes over, for example when one runs out of quota. Auto picks the model for each task by how hard it is.</p>
     <input type="hidden" name="access">
     <div class="access">
       <label class="check"><input type="checkbox" id="access-inherit"><span>Same as the team (<span id="team-level"></span>)</span></label>

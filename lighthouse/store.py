@@ -57,19 +57,21 @@ MIGRATIONS = [
     ("tasks", "provider_used", "TEXT NOT NULL DEFAULT ''"),
     ("roles", "profile", "TEXT NOT NULL DEFAULT ''"),       # written by the AI: who this agent is
     ("roles", "extra", "TEXT NOT NULL DEFAULT ''"),         # your own additions, always followed
+    ("roles", "backup_model", "TEXT NOT NULL DEFAULT ''"),  # model on the other AI, used when it takes over
 ]
 
 DEFAULT_ROLES = [
-    # title, job, provider, is_lead, review
-    ("Lead", "Turns your goals into a plan, hands tasks to the team and hires new roles when needed", "claude", 1, 0),
-    ("Researcher", "Finds, checks and summarises information", "claude", 0, 0),
-    ("Developer", "Writes, fixes and tests code and scripts", "codex", 0, 1),
-    ("Ops", "Looks after servers and services on the homelab", "claude", 0, 0),
+    # title, job, provider, is_lead, review, model, backup model (on the other AI)
+    ("Lead", "Turns your goals into a plan, hands tasks to the team and hires new roles when needed", "claude", 1, 0, "sonnet", "medium"),
+    ("Researcher", "Finds, checks and summarises information", "claude", 0, 0, "haiku", "low"),
+    ("Developer", "Writes, fixes and tests code and scripts", "claude", 0, 1, "opus", "high"),
+    ("Ops", "Looks after servers and services on the homelab", "claude", 0, 0, "auto", "auto"),
 ]
 
 TASK_FIELDS = ("title", "details", "role_id", "status", "question", "answer", "output", "session", "cost",
                "tokens", "allow_over", "parent_id", "kind", "payload", "branch", "rounds", "provider_used")
-ROLE_FIELDS = ("name", "title", "job", "provider", "model", "access", "budget", "is_lead", "review", "profile", "extra")
+ROLE_FIELDS = ("name", "title", "job", "provider", "model", "backup_model", "access", "budget", "is_lead", "review",
+               "profile", "extra")
 
 
 class Store:
@@ -87,9 +89,10 @@ class Store:
             self.db.execute("UPDATE roles SET access='cautious' WHERE access='safe'")
             self.db.execute("UPDATE roles SET access='autonomous' WHERE access='full'")
             if not self.db.execute("SELECT 1 FROM roles LIMIT 1").fetchone():
-                for title, job, provider, lead, review in DEFAULT_ROLES:
-                    self.db.execute("INSERT INTO roles(name, title, job, provider, is_lead, review, access, created) "
-                                    "VALUES (?,?,?,?,?,?,'inherit',?)", (title, title, job, provider, lead, review, time.time()))
+                for title, job, provider, lead, review, model, backup in DEFAULT_ROLES:
+                    self.db.execute("INSERT INTO roles(name, title, job, provider, is_lead, review, model, backup_model, "
+                                    "access, created) VALUES (?,?,?,?,?,?,?,?,'inherit',?)",
+                                    (title, title, job, provider, lead, review, model, backup, time.time()))
             self.db.commit()
 
     def _all(self, sql, args=()):

@@ -91,6 +91,23 @@ SAFETY = {
 }
 
 
+# Models. Claude Code takes "opus", "sonnet" or "haiku"; for Codex, "low" / "medium" / "high" is how hard it thinks.
+TIERS = {"claude": {"simple": "haiku", "medium": "sonnet", "hard": "opus"},
+         "codex": {"simple": "low", "medium": "medium", "hard": "high"}}
+HARD_WORDS = ("code", "script", "build", "debug", "fix", "refactor", "migrate", "architecture", "security", "design",
+              "deploy", "install", "configure", "automation", "database", "performance", "integrat")
+SIMPLE_WORDS = ("summar", "list", "check", "look up", "find out", "what is", "remind", "rename", "status", "translate")
+
+
+def guess_difficulty(task):
+    text = f"{task['title']} {task['details']}".lower()
+    if any(w in text for w in HARD_WORDS) or len(text) > 1200:
+        return "hard"
+    if any(w in text for w in SIMPLE_WORDS) and len(text) < 300:
+        return "simple"
+    return "medium"
+
+
 def classify(message):
     low = message.lower()
     if any(w in low for w in LIMIT_WORDS):
@@ -143,6 +160,36 @@ class Engine:
     def name_options(self, title, job, exclude_id=None, avoid=()):
         taken = [r["name"] for r in self.store.roles() if r["id"] != exclude_id]
         return names.suggest_many(*self.name_choice(), title, job, taken, avoid=avoid)
+
+    def model_for(self, role, task, provider):
+        """The model for this run: the agent's own, its backup when the other AI takes over, or an automatic pick."""
+        model = role["model"] if provider == role["provider"] else role["backup_model"]
+        if model != "auto":
+            return model
+        level = task["payload"].get("difficulty") or self.rate_difficulty(task)
+        if not task["payload"].get("difficulty"):
+            self.store.update_task(task["id"], payload=dict(task["payload"], difficulty=level))
+        picked = TIERS[provider][level]
+        self.store.log(task["id"], "model", f"Auto picked {picked} ({level} task)")
+        return picked
+
+    def rate_difficulty(self, task):
+        """Asks a fast model how hard the task is; falls back to a quick guess."""
+        guess = guess_difficulty(task)
+        if os.environ.get("LIGHTHOUSE_MOCK") == "1" or not providers.signin("claude")["ok"]:
+            return guess
+        import tempfile
+        prompt = ("How hard is this task for an AI assistant? Reply with exactly one word: simple, medium or hard.\n"
+                  "simple = quick lookups, short summaries, small checks. medium = normal multi-step work. "
+                  "hard = writing or debugging code, system changes, careful reasoning.\n\n"
+                  f"Task: {task['title']}\n{task['details'][:1500]}")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out = runner("claude")(prompt, tmp, model="haiku", access="readonly")
+            word = out["text"].strip().lower().split()[0].strip(".") if out["text"].strip() else ""
+            return word if word in ("simple", "medium", "hard") else guess
+        except (ProviderError, OSError, IndexError):
+            return guess
 
     def team_access(self):
         return self.store.get("access_default", "cautious")
@@ -308,7 +355,7 @@ class Engine:
                            + (" (continuing)" if resuming else "") + (f". {switched_note}." if switched_note else ""))
             try:
                 result = runner(provider)(
-                    prompt, ws, model=role["model"] if provider == role["provider"] else "", access=access,
+                    prompt, ws, model=self.model_for(role, task, provider), access=access,
                     session=task["session"] if resuming else "",
                     on_event=lambda kind, text: self.store.log(tid, kind, text), procs=self.procs, key=tid)
                 break
@@ -455,7 +502,10 @@ Reply with a short verdict for the person in plain, simple English (no code), th
 or, if it needs fixing, {{"state": "done", "verdict": "changes", "notes": "exactly what to fix, for {worker['name']}"}}"""
         provider, _ = self.pick_provider(reviewer)
         self.store.log(rtask["id"], "start", f"{reviewer['name']} is reviewing it with {NAMES[provider]}")
-        result = runner(provider)(prompt, self.workspace(reviewer), model="", access="safe",
+        model = self.model_for(reviewer, rtask, provider)
+        if model in ("haiku", "low", ""):
+            model = {"claude": "sonnet", "codex": "medium"}[provider]   # reviews need care
+        result = runner(provider)(prompt, self.workspace(reviewer), model=model, access="readonly",
                                   on_event=lambda k, t: self.store.log(rtask["id"], k, t), procs=self.procs,
                                   key=rtask["id"])
         text, _, _, status = parse_all(result["text"])

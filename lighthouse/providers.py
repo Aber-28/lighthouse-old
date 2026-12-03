@@ -313,7 +313,12 @@ def run_codex(prompt, cwd, model="", access="safe", session="", on_event=None, p
         _signin_cache.pop("codex", None)  # check again next time, in case you just signed in
         raise ProviderError(f"Codex {st['text']}. " + SIGN_IN_HELP["codex"])
     mode = {"full": "danger-full-access", "readonly": "read-only"}.get(access, "workspace-write")
-    flags = ["--json", "--skip-git-repo-check"] + (["-m", model] if model else [])
+    # "low" / "medium" / "high" set how hard Codex thinks; anything else is a model name.
+    if model in ("low", "medium", "high"):
+        model_flags = ["-c", f'model_reasoning_effort="{model}"']
+    else:
+        model_flags = ["-m", model] if model else []
+    flags = ["--json", "--skip-git-repo-check"] + model_flags
     if session:  # `exec resume` does not take --sandbox, so set it as a config override instead
         args = [exe, *FORCE_CHATGPT, "-c", f'sandbox_mode="{mode}"', "exec", "resume", session, *flags, "-"]
     else:

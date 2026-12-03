@@ -6,6 +6,24 @@ const ago = (t) => { const s = Date.now() / 1000 - t; return s < 60 ? 'just now'
 const AI = { claude: 'Claude Code', codex: 'Codex' };
 const ACCESS = { autonomous: 'Autonomous', cautious: 'Cautious', strict: 'Supervised', full: 'Autonomous', safe: 'Cautious' };
 const ACCESS_STOPS = ['strict', 'cautious', 'autonomous'];
+// Model choices. For Codex, low / medium / high is how hard it thinks.
+const MODELS = {
+  claude: [['auto', 'Auto (picks per task)'], ['', 'Default'], ['opus', 'Opus: most capable'], ['sonnet', 'Sonnet: balanced'], ['haiku', 'Haiku: fastest']],
+  codex: [['auto', 'Auto (picks per task)'], ['', 'Default'], ['high', 'Deep thinking'], ['medium', 'Balanced'], ['low', 'Fast']],
+};
+const OTHER_AI = { claude: 'codex', codex: 'claude' };
+const modelLabel = (ai, v) => (MODELS[ai].find(([k]) => k === v) || [v, v])[1].split(':')[0].split(' (')[0];
+function modelOptions(ai, current) {
+  const list = [...MODELS[ai]];
+  if (current && !list.some(([k]) => k === current)) list.push([current, current]);
+  return list.map(([k, label]) => `<option value="${esc(k)}" ${k === current ? 'selected' : ''}>${esc(label)}</option>`).join('');
+}
+function fillModelSelects(f, model, backup) {
+  const ai = f.elements.provider.value;
+  f.elements.model.innerHTML = modelOptions(ai, model);
+  f.elements.backup_model.innerHTML = modelOptions(OTHER_AI[ai], backup);
+  f.querySelector('.other-ai').textContent = AI[OTHER_AI[ai]];
+}
 const ACCESS_ABOUT = {
   strict: '<b>Supervised.</b> Can only look. You approve every step that changes anything, even small ones.',
   cautious: '<b>Cautious.</b> Gets on with normal work, small commands and quick scripts. Asks before anything destructive or any big change (installing software, changing settings, restarting services).',
@@ -151,7 +169,7 @@ function render() {
       <div class="muted small">${esc(r.job)}</div>
       ${r.budget > 0 ? `<div class="bar"><div style="width:${pct}%" class="${pct >= 100 ? 'over' : ''}"></div></div>
       <div class="row between small muted"><span>Est. spend / budget</span><span class="mono">${money(r.spent)} / ${money(r.budget)}</span></div>` : ''}
-      <div class="small muted">${AI[r.provider]}${r.model ? ' · ' + esc(r.model) : ''} · ${ACCESS[levelOf(r)]}${r.access === 'inherit' ? '' : ' (own)'} · ${r.skills} skill${r.skills === 1 ? '' : 's'}${r.review ? ' · reviewed' : ''}</div>
+      <div class="small muted">${AI[r.provider]} ${esc(modelLabel(r.provider, r.model) || 'Default')} · ${ACCESS[levelOf(r)]}${r.access === 'inherit' ? '' : ' (own)'} · ${r.skills} skill${r.skills === 1 ? '' : 's'}${r.review ? ' · reviewed' : ''}</div>
     </button>`;
   }).join('') || '<p class="muted">No agents yet.</p>';
 
@@ -486,6 +504,14 @@ function renderSettings() {
       <div class="access-stops" aria-hidden="true"><span>Supervised</span><span>Cautious</span><span>Autonomous</span></div>
       <p class="small muted" id="team-access-about"></p>
     </div>
+    <h4>Models</h4>
+    <p class="small muted">Which AI and model each agent uses, and its backup on the other AI when one runs out of quota. Auto picks the model for each task by how hard it is.</p>
+    <table class="models"><thead><tr><th>Agent</th><th>AI</th><th>Model</th><th>Backup</th></tr></thead><tbody>
+    ${state.roles.map((r) => `<tr data-models-row="${r.id}"><td>${esc(r.name)}${r.name !== r.title ? `<br><span class="small muted">${esc(r.title)}</span>` : ''}</td>
+      <td><select data-m="provider" aria-label="AI for ${esc(r.name)}"><option value="claude" ${r.provider === 'claude' ? 'selected' : ''}>Claude Code</option><option value="codex" ${r.provider === 'codex' ? 'selected' : ''}>Codex</option></select></td>
+      <td><select data-m="model" aria-label="Model for ${esc(r.name)}">${modelOptions(r.provider, r.model)}</select></td>
+      <td><select data-m="backup_model" aria-label="Backup model on ${AI[OTHER_AI[r.provider]]} for ${esc(r.name)}">${modelOptions(OTHER_AI[r.provider], r.backup_model)}</select><br><span class="small muted">on ${AI[OTHER_AI[r.provider]]}</span></td></tr>`).join('')}
+    </tbody></table>
     <h4>Look</h4>${choiceGrid(LOOKS, s.theme, 'data-set-look')}
     <h4>Agent names</h4><p class="small muted">Now: ${esc(themeSummary(s.name_themes, s.name_customs))}. Pick as many as you like.</p>
     ${nameGrid(s.themes, setNames ?? s.name_themes, s.name_customs, 'data-set-names', 's')}
@@ -521,8 +547,9 @@ function openTaskForm() {
 function openRoleForm(role) {
   const f = $('#role-form');
   f.reset(); formError(f);
-  for (const k of ['id', 'name', 'title', 'job', 'provider', 'model', 'access', 'budget']) f.elements[k].value = role ? (role[k] ?? '') : (k === 'provider' ? 'claude' : k === 'access' ? 'cautious' : '');
+  for (const k of ['id', 'name', 'title', 'job', 'provider', 'access', 'budget']) f.elements[k].value = role ? (role[k] ?? '') : (k === 'provider' ? 'claude' : k === 'access' ? 'cautious' : '');
   setAccess(role ? role.access : 'inherit');
+  fillModelSelects(f, role ? role.model : 'auto', role ? role.backup_model : 'auto');
   if (role && !role.budget) f.elements.budget.value = '';
   f.elements.review.checked = !!role?.review;
   $('#name-options').hidden = true; $('#name-options').innerHTML = ''; shownNames = [];
@@ -555,7 +582,7 @@ $('#role-form').addEventListener('submit', async (ev) => {
       await api(`/api/roles/${f.elements.id.value}/delete`, {});
     } else {
       if (!f.elements.name.value.trim() && !(state.setup.name_themes.join() === 'jobs' && !state.setup.name_customs.length)) { btn.textContent = 'Picking a name…'; }
-      await api('/api/roles', { id: f.elements.id.value ? +f.elements.id.value : null, name: f.elements.name.value, title: f.elements.title.value, job: f.elements.job.value, provider: f.elements.provider.value, model: f.elements.model.value, access: f.elements.access.value, budget: f.elements.budget.value || 0, review: f.elements.review.checked });
+      await api('/api/roles', { id: f.elements.id.value ? +f.elements.id.value : null, name: f.elements.name.value, title: f.elements.title.value, job: f.elements.job.value, provider: f.elements.provider.value, model: f.elements.model.value, backup_model: f.elements.backup_model.value, access: f.elements.access.value, budget: f.elements.budget.value || 0, review: f.elements.review.checked });
     }
     $('#role-dialog').close(); refresh();
   } catch (e) { formError(f, e.message); } finally { if (btn) { btn.disabled = false; btn.textContent = action === 'delete' ? 'Remove' : 'Save'; } }
@@ -616,6 +643,9 @@ async function loadAgent(tab) {
 }
 function clearSkillForm() { $('#k-old').value = ''; $('#k-name').value = ''; $('#k-content').value = ''; $('#skill-form-title').textContent = 'Add a skill'; paneError('skills'); }
 
+$('#role-form').elements.provider.addEventListener('change', () => {
+  const f = $('#role-form'); fillModelSelects(f, 'auto', 'auto');
+});
 $('#access-slider').addEventListener('input', (ev) => setAccess(ACCESS_STOPS[+ev.target.value]));
 $('#access-inherit').addEventListener('change', (ev) => setAccess(ev.target.checked ? 'inherit' : teamLevel()));
 document.addEventListener('change', async (ev) => {
@@ -623,6 +653,13 @@ document.addEventListener('change', async (ev) => {
   const v = ACCESS_STOPS[+ev.target.value];
   state.setup.access_default = v; drawTeamAccess();
   try { await api('/api/settings', { access_default: v }); lastJson = ''; refresh(); } catch (e) { alert(e.message); }
+});
+document.addEventListener('change', async (ev) => {
+  const row = ev.target.closest('[data-models-row]');
+  if (!row || !ev.target.dataset.m) return;
+  const id = +row.dataset.modelsRow, field = ev.target.dataset.m, body = { [field]: ev.target.value };
+  if (field === 'provider') { body.model = 'auto'; body.backup_model = 'auto'; }
+  try { await api(`/api/roles/${id}/models`, body); lastJson = ''; await refresh(); $('#settings').dataset.last = ''; renderSettings(); } catch (e) { alert(e.message); }
 });
 document.addEventListener('input', (ev) => { if (ev.target.id === 'team-slider') $('#team-access-label').textContent = ACCESS[ACCESS_STOPS[+ev.target.value]]; });
 $('#role-tabs').addEventListener('click', (ev) => { const t = ev.target.closest('[data-tab]'); if (t) showTab(t.dataset.tab); });

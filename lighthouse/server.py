@@ -374,6 +374,16 @@ def make_handler(app):
                 if not rid or "profile" not in body and not s.role(new_id)["profile"]:
                     e.profile_later(new_id)
                 return self._send(200, {"id": new_id})
+            m = re.fullmatch(r"/api/roles/(\d+)/models", path)
+            if m and s.role(int(m.group(1))):
+                vals = {}
+                if body.get("provider") in CLI_NAMES:
+                    vals["provider"] = body["provider"]
+                for k in ("model", "backup_model"):
+                    if k in body:
+                        vals[k] = re.sub(r"[^\w.:\-\[\]]", "", str(body[k]))[:60]
+                s.save_role(vals, int(m.group(1)))
+                return self._send(200, {"ok": True})
             m = re.fullmatch(r"/api/roles/(\d+)/(profile|skill|skill-delete)", path)
             if m:
                 role = s.role(int(m.group(1)))
@@ -450,6 +460,7 @@ def check_role(b):
     except ValueError:
         return "The budget must be a number."
     b["model"] = re.sub(r"[^\w.:\-\[\]]", "", str(b.get("model", "")))[:60]
+    b["backup_model"] = re.sub(r"[^\w.:\-\[\]]", "", str(b.get("backup_model", "")))[:60]
     b["job"] = str(b.get("job", ""))[:300]
     if "id" in b:
         b["id"] = int(b["id"]) if b["id"] else None
